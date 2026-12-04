@@ -1,11 +1,14 @@
 //! Virtual-key names, combo parsing and key injection via SendInput.
 
+use crate::config::MouseButton;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// Marker placed in dwExtraInfo of every event we inject, so our own hook ignores it.
 pub const INJECT_TAG: usize = 0x494B_4221; // "IKB!"
 
 const NAMED: &[(&str, u16)] = &[
+    // Mouse buttons use their Windows virtual-key codes, so combos like "Ctrl+MouseLeft" work.
+    ("MouseLeft", 0x01), ("MouseRight", 0x02), ("MouseMiddle", 0x04), ("MouseBack", 0x05), ("MouseForward", 0x06),
     ("Backspace", 0x08), ("Tab", 0x09), ("Enter", 0x0D), ("Shift", 0x10), ("Ctrl", 0x11),
     ("Alt", 0x12), ("Pause", 0x13), ("CapsLock", 0x14), ("Esc", 0x1B), ("Space", 0x20),
     ("PageUp", 0x21), ("PageDown", 0x22), ("End", 0x23), ("Home", 0x24), ("Left", 0x25),
@@ -28,6 +31,8 @@ const ALIASES: &[(&str, u16)] = &[
     ("control", 0x11), ("ctl", 0x11), ("escape", 0x1B), ("return", 0x0D), ("del", 0x2E),
     ("ins", 0x2D), ("pgup", 0x21), ("pgdn", 0x22), ("windows", 0x5B), ("super", 0x5B),
     ("meta", 0x5B), ("prtsc", 0x2C), ("play", 0xB3), ("next", 0xB0), ("prev", 0xB1),
+    ("lmb", 0x01), ("rmb", 0x02), ("mmb", 0x04), ("leftclick", 0x01), ("rightclick", 0x02),
+    ("middleclick", 0x04), ("mouse4", 0x05), ("mouse5", 0x06), ("xbutton1", 0x05), ("xbutton2", 0x06),
     ("volup", 0xAF), ("voldown", 0xAE), ("plus", 0xBB), ("minus", 0xBD),
 ];
 
@@ -93,7 +98,32 @@ fn is_extended(vk: u16) -> bool {
     )
 }
 
+/// The mouse button a virtual-key code stands for, if any.
+pub fn vk_mouse_button(vk: u16) -> Option<MouseButton> {
+    match vk {
+        0x01 => Some(MouseButton::Left),
+        0x02 => Some(MouseButton::Right),
+        0x04 => Some(MouseButton::Middle),
+        0x05 => Some(MouseButton::X1),
+        0x06 => Some(MouseButton::X2),
+        _ => None,
+    }
+}
+
+pub fn mouse_button_vk(b: MouseButton) -> u16 {
+    match b {
+        MouseButton::Left => 0x01,
+        MouseButton::Right => 0x02,
+        MouseButton::Middle => 0x04,
+        MouseButton::X1 => 0x05,
+        MouseButton::X2 => 0x06,
+    }
+}
+
 fn key_input(vk: u16, up: bool) -> INPUT {
+    if let Some(b) = vk_mouse_button(vk) {
+        return button_input(b, up);
+    }
     let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
     let mut flags = 0;
     if up {
@@ -119,13 +149,17 @@ fn send(inputs: &[INPUT]) {
     }
 }
 
-fn is_modifier(vk: u16) -> bool {
+pub fn is_modifier(vk: u16) -> bool {
     matches!(vk, 0x10..=0x12 | 0xA0..=0xA5 | 0x5B | 0x5C)
 }
 
 /// The key that auto-repeats while a combo is held: its last non-modifier key
 /// (C in Ctrl+C). Combos of only modifiers don't repeat.
 pub fn repeat_key(vks: &[u16]) -> Option<u16> {
+    // Mouse buttons don't auto-repeat, and neither do keys pressed together with one.
+    if vks.iter().any(|v| vk_mouse_button(*v).is_some()) {
+        return None;
+    }
     vks.iter().rev().copied().find(|v| !is_modifier(*v))
 }
 
@@ -193,6 +227,94 @@ pub fn type_text(text: &str) {
     send(&v);
 }
 
+fn mouse_input(dx: i32, dy: i32, data: i32, flags: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: INJECT_TAG },
+        },
+    }
+}
+
+fn button_input(b: MouseButton, up: bool) -> INPUT {
+    let (down_flag, up_flag, data) = match b {
+        MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+        MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+        MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+        MouseButton::X1 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 1), // XBUTTON1
+        MouseButton::X2 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2), // XBUTTON2
+    };
+    mouse_input(0, 0, data, if up { up_flag } else { down_flag })
+}
+
+pub fn mouse_down(b: MouseButton) {
+    send(&[button_input(b, false)]);
+}
+
+pub fn mouse_up(b: MouseButton) {
+    send(&[button_input(b, true)]);
+}
+
+pub fn click(b: MouseButton) {
+    send(&[button_input(b, false), button_input(b, true)]);
+}
+
+/// Turn the wheel by whole notches (positive = up / right).
+pub fn scroll(notches: i32, horizontal: bool) {
+    const WHEEL_DELTA: i32 = 120;
+    let flag = if horizontal { MOUSEEVENTF_HWHEEL } else { MOUSEEVENTF_WHEEL };
+    send(&[mouse_input(0, 0, notches.saturating_mul(WHEEL_DELTA), flag)]);
+}
+
+/// Run `f` with this thread treating coordinates as physical pixels, so positions mean
+/// the same in the settings window and the background app at any display scaling.
+fn physical_pixels<T>(f: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    unsafe {
+        let old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let r = f();
+        if !old.is_null() {
+            SetThreadDpiAwarenessContext(old);
+        }
+        r
+    }
+}
+
+/// Where the cursor is now, in physical screen pixels.
+pub fn cursor_pos() -> (i32, i32) {
+    use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+    physical_pixels(|| {
+        let mut p = POINT { x: 0, y: 0 };
+        unsafe { GetCursorPos(&mut p) };
+        (p.x, p.y)
+    })
+}
+
+/// Move the cursor to physical screen pixel (x, y), on any monitor.
+pub fn move_to(x: i32, y: i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    physical_pixels(|| {
+        let (left, top, w, h) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2),
+            )
+        };
+        // Absolute input is 0..=65535 across the whole virtual desktop.
+        let nx = ((x - left).clamp(0, w - 1) as i64 * 65535 / (w - 1) as i64) as i32;
+        let ny = ((y - top).clamp(0, h - 1) as i64 * 65535 / (h - 1) as i64) as i32;
+        send(&[mouse_input(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
+    })
+}
+
+/// Move the cursor by (dx, dy). Sent as raw motion, so games see it too; Windows'
+/// pointer speed setting applies.
+pub fn move_by(dx: i32, dy: i32) {
+    send(&[mouse_input(dx, dy, 0, MOUSEEVENTF_MOVE)]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,6 +340,15 @@ mod tests {
         assert_eq!(last_unreleased(&[KeyDown(0x11), Delay(50), KeyUp(0x11)]), None);
         assert_eq!(last_unreleased(&[KeyDown(0x41), Tap("Enter".into()), Text("x".into())]), Some(0x41));
     }
+    #[test]
+    fn mouse_combos() {
+        assert_eq!(parse_combo("Ctrl+MouseLeft").unwrap(), vec![0x11, 0x01]);
+        assert_eq!(parse_combo("mouse4").unwrap(), vec![0x05]);
+        assert_eq!(combo_name(&[0x10, 0x06]), "Shift+MouseForward");
+        assert_eq!(repeat_key(&[0x11, 0x01]), None);
+        assert_eq!(vk_mouse_button(0x02), Some(MouseButton::Right));
+    }
+
     #[test]
     fn combos() {
         assert_eq!(parse_combo("Ctrl+Shift+Esc").unwrap(), vec![0x11, 0x10, 0x1B]);

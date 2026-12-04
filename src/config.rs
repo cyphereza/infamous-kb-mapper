@@ -49,6 +49,60 @@ pub enum Step {
     Tap(String),
     Text(String),
     Delay(u32),
+    /// Press and release a mouse button.
+    Click(MouseButton),
+    MouseDown(MouseButton),
+    MouseUp(MouseButton),
+    /// Turn the wheel by `notches` (positive = up / right).
+    Scroll { notches: i32, horizontal: bool },
+    /// Move the cursor to screen pixel (x, y), or by (x, y) when `relative`, gliding
+    /// there from where it is over `duration_ms` (0 = jump).
+    MoveCursor {
+        x: i32,
+        y: i32,
+        relative: bool,
+        #[serde(default)]
+        duration_ms: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    X1,
+    X2,
+}
+
+impl MouseButton {
+    pub const ALL: [MouseButton; 5] = [MouseButton::Left, MouseButton::Right, MouseButton::Middle, MouseButton::X1, MouseButton::X2];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MouseButton::Left => "Left",
+            MouseButton::Right => "Right",
+            MouseButton::Middle => "Middle",
+            MouseButton::X1 => "Back (X1)",
+            MouseButton::X2 => "Forward (X2)",
+        }
+    }
+}
+
+/// The most recently pressed mouse button that a macro holds down at its end.
+pub fn last_unreleased_button(steps: &[Step]) -> Option<MouseButton> {
+    let mut held: Vec<MouseButton> = Vec::new();
+    for s in steps {
+        match s {
+            Step::MouseDown(b) => {
+                held.retain(|v| v != b);
+                held.push(*b);
+            }
+            Step::MouseUp(b) => held.retain(|v| v != b),
+            _ => {}
+        }
+    }
+    held.last().copied()
 }
 
 /// The most recently pressed key that a macro holds down at its end (a Key down with no

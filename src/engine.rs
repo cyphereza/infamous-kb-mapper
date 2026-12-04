@@ -1,6 +1,6 @@
 //! Turns key presses into actions for the active profile.
 
-use crate::config::{Action, Config, Repeat, Step, Trigger};
+use crate::config::{Action, Config, MouseButton, Repeat, Step, Trigger};
 use crate::keys;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -360,8 +360,42 @@ fn sleep_stoppable(ms: u32, stop: &AtomicBool) {
     }
 }
 
+/// Move the cursor smoothly (eased in and out) from where it is now, over `ms`.
+/// Absolute moves end exactly on (x, y). Relative moves are sent as raw motion so games
+/// see them; their steps add up to exactly (x, y) before Windows' pointer speed applies.
+fn glide(x: i32, y: i32, relative: bool, ms: u32, stop: &AtomicBool) {
+    const FRAME: Duration = Duration::from_millis(8);
+    let start_pos = if relative { (0, 0) } else { keys::cursor_pos() };
+    let (dx, dy) = if relative { (x, y) } else { (x - start_pos.0, y - start_pos.1) };
+    if ms == 0 || (dx == 0 && dy == 0) {
+        if relative { keys::move_by(x, y) } else { keys::move_to(x, y) }
+        return;
+    }
+    let total = Duration::from_millis(ms as u64);
+    let start = Instant::now();
+    let mut sent = (0, 0); // offset from the start reached so far
+    loop {
+        let t = (start.elapsed().as_secs_f64() / total.as_secs_f64()).min(1.0);
+        let e = t * t * (3.0 - 2.0 * t); // smoothstep: slow start and end
+        let at = ((dx as f64 * e).round() as i32, (dy as f64 * e).round() as i32);
+        if at != sent {
+            if relative {
+                keys::move_by(at.0 - sent.0, at.1 - sent.1);
+            } else {
+                keys::move_to(start_pos.0 + at.0, start_pos.1 + at.1);
+            }
+            sent = at;
+        }
+        if t >= 1.0 || stop.load(Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(FRAME);
+    }
+}
+
 pub fn run_macro(steps: &[Step], repeat: Repeat, repeat_delay_ms: u32, stop: &AtomicBool) {
     let mut down: Vec<u16> = Vec::new();
+    let mut buttons: Vec<MouseButton> = Vec::new();
     loop {
         for s in steps {
             if stop.load(Ordering::Relaxed) {
@@ -385,6 +419,17 @@ pub fn run_macro(steps: &[Step], repeat: Repeat, repeat_delay_ms: u32, stop: &At
                 }
                 Step::Text(t) => keys::type_text(t),
                 Step::Delay(ms) => sleep_stoppable(*ms, stop),
+                Step::Click(b) => keys::click(*b),
+                Step::MouseDown(b) => {
+                    keys::mouse_down(*b);
+                    buttons.push(*b);
+                }
+                Step::MouseUp(b) => {
+                    keys::mouse_up(*b);
+                    buttons.retain(|v| v != b);
+                }
+                Step::Scroll { notches, horizontal } => keys::scroll(*notches, *horizontal),
+                Step::MoveCursor { x, y, relative, duration_ms } => glide(*x, *y, *relative, *duration_ms, stop),
             }
         }
         if repeat == Repeat::Once || stop.load(Ordering::Relaxed) {
@@ -397,9 +442,12 @@ pub fn run_macro(steps: &[Step], repeat: Repeat, repeat_delay_ms: u32, stop: &At
             std::thread::sleep(Duration::from_millis(15));
         }
     }
-    // Never leave keys stuck down.
+    // Never leave keys or mouse buttons stuck down.
     for vk in down.into_iter().rev() {
         keys::key_up(vk);
+    }
+    for b in buttons.into_iter().rev() {
+        keys::mouse_up(b);
     }
 }
 

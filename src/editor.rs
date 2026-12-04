@@ -4,7 +4,7 @@
 #![windows_subsystem = "windows"]
 
 use eframe::egui;
-use ikb::config::{Action, Config, KeyDef, Profile, Repeat, Step, Trigger};
+use ikb::config::{Action, Config, KeyDef, MouseButton, Profile, Repeat, Step, Trigger};
 use ikb::corsair::{self, HidChange};
 use ikb::keys;
 use ikb::win::{self, HookKey};
@@ -119,6 +119,8 @@ struct App {
     autostart: bool,
     soft_confirm: Option<SoftConfirm>,
     copy_confirm: Option<CopyConfirm>,
+    /// "Pick" on a Move cursor step: (profile, G key, step index, when to read the cursor).
+    pick_pos: Option<(usize, usize, usize, Instant)>,
 }
 
 /// What a picked program is for.
@@ -179,6 +181,7 @@ impl App {
             autostart: win::autostart_enabled(),
             soft_confirm: None,
             copy_confirm: None,
+            pick_pos: None,
             last_input: None,
             learn_started: None,
             learn_seen: Vec::new(),
@@ -595,6 +598,13 @@ fn step_label(s: &Step) -> String {
         Step::Tap(c) => format!("Tap {c}"),
         Step::Text(t) => format!("Text \"{t}\""),
         Step::Delay(ms) => format!("Wait {ms} ms"),
+        Step::Click(b) => format!("Click {}", b.name()),
+        Step::MouseDown(b) => format!("Mouse down {}", b.name()),
+        Step::MouseUp(b) => format!("Mouse up {}", b.name()),
+        Step::Scroll { notches, horizontal } => format!("Scroll {notches}{}", if *horizontal { " sideways" } else { "" }),
+        Step::MoveCursor { x, y, relative, duration_ms } => {
+            format!("Move {} {x}, {y}{}", if *relative { "by" } else { "to" }, if *duration_ms > 0 { format!(" over {duration_ms} ms") } else { String::new() })
+        }
     }
 }
 
@@ -1219,6 +1229,13 @@ impl App {
         let mut stop_record = false;
         let mut cancel_capture = false;
         let mut changed = false;
+        // A cursor pick only applies to the G key and profile it was started on.
+        let picking: Option<(usize, Instant)> = match self.pick_pos {
+            Some((p, k, i, at)) if p == self.sel_profile && k == self.sel_key => Some((i, at)),
+            _ => None,
+        };
+        let (sel_profile, sel_key) = (self.sel_profile, self.sel_key);
+        let mut pick_change: Option<Option<(usize, usize, usize, Instant)>> = None;
         let recording_steps: Option<Vec<Step>> = if let Capture::Record { steps, .. } = &self.capture { Some(steps.clone()) } else { None };
         // Other G keys and what they do now, for "Copy to".
         let copy_targets: Vec<(String, &'static str)> = {
@@ -1302,7 +1319,21 @@ impl App {
                         ui.colored_label(theme::ERROR, e);
                     }
                 }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Mouse:");
+                    for mb in MouseButton::ALL {
+                        let hover = "Remap to this mouse button. Ctrl, Shift, Alt or Win already in the box are kept (e.g. Ctrl+MouseLeft).";
+                        if ui.button(mb.name()).on_hover_text(hover).clicked() {
+                            // Keep any modifiers already typed; replace the rest with the button.
+                            let mut vks: Vec<u16> = keys::parse_combo(combo).unwrap_or_default().into_iter().filter(|v| keys::is_modifier(*v)).collect();
+                            vks.push(keys::mouse_button_vk(mb));
+                            *combo = keys::combo_name(&vks);
+                            changed = true;
+                        }
+                    }
+                });
                 ui.small("Media: PlayPause, NextTrack, PrevTrack, StopMedia, VolumeUp, VolumeDown, Mute");
+                ui.small("Mouse: MouseLeft, MouseRight, MouseMiddle, MouseBack, MouseForward");
                 ui.add_space(4.0);
                 egui::Grid::new("remap_delays").num_columns(2).show(ui, |ui| {
                     ui.label("Delay before press:");
@@ -1368,6 +1399,23 @@ impl App {
                         }
                     }
                 });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Mouse:");
+                    let (cx, cy) = keys::cursor_pos();
+                    for (label, s) in [
+                        ("Click", Step::Click(MouseButton::Left)),
+                        ("Button down", Step::MouseDown(MouseButton::Left)),
+                        // Releases the most recent button still held down, if any.
+                        ("Button up", Step::MouseUp(ikb::config::last_unreleased_button(steps).unwrap_or(MouseButton::Left))),
+                        ("Scroll", Step::Scroll { notches: -3, horizontal: false }),
+                        ("Move cursor", Step::MoveCursor { x: cx, y: cy, relative: false, duration_ms: 300 }),
+                    ] {
+                        if ui.button(label).clicked() {
+                            steps.push(s);
+                            changed = true;
+                        }
+                    }
+                });
                 ui.separator();
                 let mut op: Option<(usize, i32)> = None; // (index, -1 up / +1 down / 0 delete)
                 let down_flags: Vec<bool> = steps.iter().map(|s| matches!(s, Step::KeyDown(_))).collect();
@@ -1381,6 +1429,7 @@ impl App {
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
                             ui.monospace(format!("{:>3}", i + 1));
+                            let s_kind = match s { Step::Click(_) => 1, Step::MouseDown(_) => 2, _ => 3 };
                             match s {
                                 Step::KeyDown(vk) | Step::KeyUp(vk) => {
                                     ui.label(if down_flags[i] { "Key down" } else { "Key up" });
@@ -1446,6 +1495,69 @@ impl App {
                                     ui.label("Wait");
                                     changed |= ui.add(egui::DragValue::new(ms).range(0..=60_000).suffix(" ms")).changed();
                                 }
+                                Step::Click(b) | Step::MouseDown(b) | Step::MouseUp(b) => {
+                                    ui.label(match s_kind {
+                                        1 => "Click",
+                                        2 => "Button down",
+                                        _ => "Button up",
+                                    });
+                                    egui::ComboBox::from_id_salt(("mouse_btn", i)).selected_text(b.name()).show_ui(ui, |ui| {
+                                        for v in MouseButton::ALL {
+                                            changed |= ui.selectable_value(b, v, v.name()).changed();
+                                        }
+                                    });
+                                }
+                                Step::Scroll { notches, horizontal } => {
+                                    ui.label("Scroll");
+                                    changed |= ui
+                                        .add(egui::DragValue::new(notches).range(-100..=100).speed(0.1).suffix(" notches"))
+                                        .on_hover_text(if *horizontal { "Positive = right, negative = left" } else { "Positive = up, negative = down" })
+                                        .changed();
+                                    changed |= ui.checkbox(horizontal, "sideways").changed();
+                                }
+                                Step::MoveCursor { x, y, relative, duration_ms } => {
+                                    ui.label("Move");
+                                    egui::ComboBox::from_id_salt(("move_kind", i))
+                                        .selected_text(if *relative { "by" } else { "to" })
+                                        .width(48.0)
+                                        .show_ui(ui, |ui| {
+                                            changed |= ui.selectable_value(relative, false, "to").on_hover_text("A screen position (pixels)").changed();
+                                            changed |= ui.selectable_value(relative, true, "by").on_hover_text("An offset from where the cursor is (Windows pointer speed applies)").changed();
+                                        });
+                                    changed |= ui.add(egui::DragValue::new(x).prefix("x ")).changed();
+                                    changed |= ui.add(egui::DragValue::new(y).prefix("y ")).changed();
+                                    changed |= ui
+                                        .add(egui::DragValue::new(duration_ms).range(0..=10_000).speed(5).prefix("over ").suffix(" ms"))
+                                        .on_hover_text("Glide smoothly from where the cursor is, taking this long (0 = jump instantly)")
+                                        .changed();
+                                    if !*relative {
+                                        match picking {
+                                            Some((pi, at)) if pi == i => {
+                                                let left = at.saturating_duration_since(Instant::now());
+                                                if left.is_zero() {
+                                                    (*x, *y) = keys::cursor_pos();
+                                                    changed = true;
+                                                    pick_change = Some(None);
+                                                } else {
+                                                    let (cx, cy) = keys::cursor_pos();
+                                                    if ui.button(format!("{:.1} s... {cx}, {cy}", left.as_secs_f32())).on_hover_text("Click to cancel").clicked() {
+                                                        pick_change = Some(None);
+                                                    }
+                                                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                                                }
+                                            }
+                                            _ => {
+                                                if ui
+                                                    .add_enabled(picking.is_none(), egui::Button::new("Pick"))
+                                                    .on_hover_text("Click, then put the cursor where it should go: the position is taken after 3 s")
+                                                    .clicked()
+                                                {
+                                                    pick_change = Some(Some((sel_profile, sel_key, i, Instant::now() + std::time::Duration::from_secs(3))));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             });
                         });
@@ -1458,6 +1570,9 @@ impl App {
                     // Step numbers change: a key capture in progress would land on the wrong step.
                     if capturing_step.is_some() {
                         cancel_capture = true;
+                    }
+                    if picking.is_some() {
+                        pick_change = Some(None);
                     }
                     match d {
                         0 => { steps.remove(i); }
@@ -1531,6 +1646,12 @@ impl App {
         }
         if let Some(to) = copy_to {
             self.request_copy(to);
+        }
+        match pick_change {
+            Some(p) => self.pick_pos = p,
+            // Picks started on another G key or profile are dropped once it is left.
+            None if self.pick_pos.is_some() && picking.is_none() => self.pick_pos = None,
+            None => {}
         }
         if cancel_capture {
             self.capture = Capture::Off;
