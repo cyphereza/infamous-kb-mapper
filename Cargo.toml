@@ -1,0 +1,51 @@
+[package]
+name = "infamous-kb-mapper"
+version = "0.1.0"
+license = "MIT"
+edition = "2021"
+description = "Lightweight Corsair G-key mapper for Windows (iCUE-style macros, remaps and launchers)"
+
+[lib]
+name = "ikb"
+path = "src/lib.rs"
+
+# Background tray process: reads the keyboard and runs actions. Kept tiny.
+[[bin]]
+name = "infamous-kb"
+path = "src/main.rs"
+
+# Settings window. Only runs while open, so its memory is released when closed.
+[[bin]]
+name = "infamous-kb-editor"
+path = "src/editor.rs"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"] }
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow"] }
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Accessibility",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Registry",
+    "Win32_Graphics_Gdi",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+
+[build-dependencies]
+embed-resource = "3.0.12"

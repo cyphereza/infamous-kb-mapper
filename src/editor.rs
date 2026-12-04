@@ -1,0 +1,1227 @@
+//! Infamous KB settings window. Runs only while open; edits config.json and tells the
+//! background process to reload.
+
+#![windows_subsystem = "windows"]
+
+use eframe::egui;
+use ikb::config::{Action, Config, KeyDef, Profile, Repeat, Step, Trigger};
+use ikb::corsair::{self, HidChange};
+use ikb::keys;
+use ikb::win::{self, HookKey};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn main() -> eframe::Result<()> {
+    // One editor at a time: focus the existing one instead.
+    unsafe {
+        use windows_sys::Win32::Foundation::*;
+        windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, win::wide(&format!("Local\\InfamousKbEditor{}", ikb::config::instance_suffix())).as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            use windows_sys::Win32::UI::WindowsAndMessaging::*;
+            let h = win::find_editor_window();
+            if !h.is_null() {
+                ShowWindow(h, SW_RESTORE);
+                SetForegroundWindow(h);
+            }
+            return Ok(());
+        }
+    }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([900.0, 600.0])
+            .with_min_inner_size([700.0, 420.0])
+            .with_icon(egui::IconData { rgba: include_bytes!("../assets/icon64.rgba").to_vec(), width: 64, height: 64 }),
+        ..Default::default()
+    };
+    eframe::run_native(&win::editor_title(), options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
+}
+
+enum Learn {
+    Off,
+    /// Ignore HID bits that change by themselves for a moment.
+    Baseline { key: usize, until: Instant, noisy: HashSet<Trigger> },
+    /// First Corsair HID press and first normal key press seen since learning started.
+    /// HID wins: in software mode every key (G keys included) reports over HID.
+    Wait { key: usize, noisy: HashSet<Trigger>, hid: Option<(Trigger, Instant)>, vk: Option<(u16, Instant)> },
+}
+
+enum Capture {
+    Off,
+    Combo { downs: Vec<u16>, held: HashSet<u16> },
+    Record { steps: Vec<Step>, last: Option<u32>, held: HashSet<u16> },
+    /// Next key pressed becomes the key of macro step `idx` (Key down / Key up).
+    StepKey { idx: usize },
+}
+
+struct SoftConfirm {
+    deadline: Instant,
+    typed: String,
+}
+
+struct App {
+    /// Last input seen from the keyboard (for the "is anything arriving?" readout).
+    last_input: Option<(String, Instant)>,
+    learn_started: Option<Instant>,
+    /// What learning saw, shown live so a failed learn can be diagnosed.
+    learn_seen: Vec<String>,
+    /// Guided setup: learn G1..G6 one after another.
+    wizard: bool,
+    /// Modifier state last seen in this window's input (to synthesize Ctrl/Shift/Alt events).
+    mods: egui::Modifiers,
+    /// When the first unsaved change was made (autosave fires shortly after).
+    dirty_since: Option<Instant>,
+    /// Serialized config as of the last frame, to notice every edit (for autosave timing).
+    snapshot: String,
+    cfg: Config,
+    dirty: bool,
+    sel_key: usize,
+    sel_profile: usize,
+    hid_rx: Receiver<HidChange>,
+    hook_rx: Receiver<HookKey>,
+    hook_tid: u32,
+    hid: Arc<corsair::Controller>,
+    lit: HashSet<String>,
+    learn: Learn,
+    capture: Capture,
+    record_delays: bool,
+    new_profile_name: String,
+    apps_text: String,
+    running: Vec<String>,
+    running_at: Option<Instant>,
+    /// Open "Browse for program" dialog: what to do with the result, and where it arrives.
+    browse: Option<(BrowseFor, Receiver<Option<String>>)>,
+    /// When we last told the background app to pause G-key actions (None = not paused).
+    paused_daemon: Option<Instant>,
+    status: String,
+    autostart: bool,
+    soft_confirm: Option<SoftConfirm>,
+}
+
+/// What a picked program is for.
+#[derive(Clone)]
+enum BrowseFor {
+    /// Make a new profile for it.
+    NewProfile,
+    /// Add it to this profile's app list.
+    AddTo(String),
+}
+
+impl App {
+    fn new(ctx: &egui::Context) -> App {
+        let (htx, hid_rx) = channel();
+        let c1 = ctx.clone();
+        let hid = corsair::start(
+            Arc::new(move |c| {
+                let ok = htx.send(c).is_ok();
+                c1.request_repaint();
+                ok
+            }),
+            false,
+        );
+        let (ktx, hook_rx) = channel();
+        let hook_tid = win::spawn_hook_thread(ktx);
+        let mut cfg = Config::load();
+        normalize_keys(&mut cfg);
+        hid.want_software.store(cfg.software_mode, std::sync::atomic::Ordering::Relaxed);
+        hid.defer_to_daemon.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut app = App {
+            dirty: false,
+            sel_key: 0,
+            sel_profile: cfg.profiles.iter().position(|p| p.name == cfg.default_profile).unwrap_or(0),
+            cfg,
+            hid_rx,
+            hook_rx,
+            hook_tid,
+            hid,
+            lit: HashSet::new(),
+            learn: Learn::Off,
+            capture: Capture::Off,
+            record_delays: true,
+            new_profile_name: String::new(),
+            apps_text: String::new(),
+            running: Vec::new(),
+            running_at: None,
+            browse: None,
+            paused_daemon: None,
+            status: String::new(),
+            autostart: win::autostart_enabled(),
+            soft_confirm: None,
+            last_input: None,
+            learn_started: None,
+            learn_seen: Vec::new(),
+            wizard: false,
+            mods: egui::Modifiers::default(),
+            dirty_since: None,
+            snapshot: String::new(),
+        };
+        for p in &mut app.cfg.profiles {
+            p.bindings.retain(|_, a| *a != Action::None);
+        }
+        app.snapshot = serde_json::to_string(&app.cfg).unwrap_or_default();
+        app.sync_apps_text();
+        app
+    }
+
+    fn sync_apps_text(&mut self) {
+        self.apps_text = self.cfg.profiles.get(self.sel_profile).map(|p| p.apps.join(", ")).unwrap_or_default();
+    }
+
+    fn save(&mut self) {
+        match self.cfg.save() {
+            Ok(()) => {
+                self.dirty = false;
+                self.dirty_since = None;
+                if !win::notify_daemon(win::MSG_RELOAD, 0) {
+                    self.status = "Saved, but the background app is not running: click Start.".into();
+                }
+            }
+            Err(e) => self.status = format!("Save failed: {e}"),
+        }
+    }
+
+    /// The G key whose trigger is this normal key (e.g. G1 set to F13 in iCUE), if any.
+    fn g_key_for_vk(&self, vk: u16) -> Option<String> {
+        self.key_name_for(&Trigger::Vk(vk))
+    }
+
+    /// Where the first macro step without a key is (blocks saving), e.g. "G2 in Default, step 3".
+    fn first_alert(&self) -> Option<String> {
+        for p in &self.cfg.profiles {
+            for (key, a) in &p.bindings {
+                if let Action::Macro { steps, .. } = a {
+                    if let Some(i) = steps.iter().position(|s| matches!(s, Step::KeyDown(0) | Step::KeyUp(0))) {
+                        return Some(format!("{key} in {}, step {}", p.name, i + 1));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn key_name_for(&self, t: &Trigger) -> Option<String> {
+        self.cfg.keys.iter().find(|k| k.trigger.as_ref() == Some(t)).map(|k| k.name.clone())
+    }
+
+    fn start_learn(&mut self, key: usize) {
+        ikb::debug_log(&format!("editor learn start {key}"));
+        self.learn_started = Some(Instant::now());
+        self.learn_seen.clear();
+        self.learn = Learn::Baseline { key, until: Instant::now() + Duration::from_millis(400), noisy: HashSet::new() };
+    }
+
+    fn finish_learn(&mut self, key: usize, t: Option<Trigger>) {
+        self.learn = Learn::Off;
+        let Some(t) = t else {
+            self.wizard = false;
+            return;
+        };
+        // During setup, pressing an already-done key again (e.g. G1 twice) is ignored.
+        if self.wizard {
+            if let Some(prev) = self.cfg.keys[..key].iter().find(|k| k.trigger.as_ref() == Some(&t)) {
+                self.status = format!("That was {} again. Press {}.", prev.name, self.cfg.keys[key].name);
+                self.start_learn(key);
+                return;
+            }
+        }
+        for k in self.cfg.keys.iter_mut() {
+            if k.trigger.as_ref() == Some(&t) {
+                k.trigger = None;
+            }
+        }
+        self.status = format!("{} is set up.", self.cfg.keys[key].name);
+        self.cfg.keys[key].trigger = Some(t);
+        self.dirty = true;
+        if self.wizard {
+            if key + 1 < self.cfg.keys.len() {
+                self.sel_key = key + 1;
+                self.start_learn(key + 1);
+            } else {
+                self.wizard = false;
+                self.sel_key = 0;
+                self.status = "All G keys are set up.".into();
+            }
+        }
+    }
+
+    /// Key events from this window's own input. While the window is focused Windows does not
+    /// deliver keys to our low-level hook, so egui's events are the source then.
+    fn window_keys(&mut self, ctx: &egui::Context) -> Vec<HookKey> {
+        let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() };
+        let mut out = Vec::new();
+        let (events, final_mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
+        let push_mods = |m: egui::Modifiers, out: &mut Vec<HookKey>, prev: &mut egui::Modifiers| {
+            for (was, is, vk) in [(prev.ctrl, m.ctrl, 0xA2u16), (prev.shift, m.shift, 0xA0), (prev.alt, m.alt, 0xA4)] {
+                if was != is {
+                    out.push(HookKey { vk, pressed: is, time: now });
+                }
+            }
+            *prev = m;
+        };
+        let mut prev = self.mods;
+        for e in events {
+            match e {
+                egui::Event::Key { key, physical_key, pressed, repeat, modifiers } => {
+                    push_mods(modifiers, &mut out, &mut prev);
+                    if repeat {
+                        continue;
+                    }
+                    if let Some(vk) = egui_key_to_vk(physical_key.unwrap_or(key)) {
+                        out.push(HookKey { vk, pressed, time: now });
+                    }
+                }
+                // egui turns Ctrl+C/X/V presses into these instead of key events.
+                egui::Event::Copy => out.push(HookKey { vk: 0x43, pressed: true, time: now }),
+                egui::Event::Cut => out.push(HookKey { vk: 0x58, pressed: true, time: now }),
+                egui::Event::Paste(_) => out.push(HookKey { vk: 0x56, pressed: true, time: now }),
+                _ => {}
+            }
+        }
+        push_mods(final_mods, &mut out, &mut prev);
+        self.mods = prev;
+        out
+    }
+
+    fn pump(&mut self, ctx: &egui::Context) {
+        // Result of the "Browse..." dialog
+        let done = match &self.browse {
+            Some((what, rx)) => match rx.try_recv() {
+                Ok(picked) => Some(picked.map(|exe| (what.clone(), exe))),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+                Err(_) => None,
+            },
+            None => None,
+        };
+        if let Some(picked) = done {
+            self.browse = None;
+            if let Some((what, exe)) = picked {
+                self.use_app(what, exe);
+            }
+        }
+        // HID events
+        while let Ok(c) = self.hid_rx.try_recv() {
+            if c.pressed {
+                let name = self.key_name_for(&c.trigger).unwrap_or_else(|| c.trigger.describe());
+                self.last_input = Some((format!("{name} (Corsair HID)"), Instant::now()));
+            }
+            if let Some(n) = self.key_name_for(&c.trigger) {
+                if c.pressed { self.lit.insert(n); } else { self.lit.remove(&n); }
+            }
+            if c.pressed && !matches!(self.learn, Learn::Off) {
+                let note = match &self.learn {
+                    Learn::Baseline { .. } => " (ignored: too early)",
+                    Learn::Wait { noisy, .. } if noisy.contains(&c.trigger) => " (ignored: changes by itself)",
+                    _ => "",
+                };
+                self.learn_seen.push(format!("{}{note}", c.trigger.describe()));
+            }
+            match &mut self.learn {
+                Learn::Baseline { noisy, .. } => {
+                    noisy.insert(c.trigger);
+                }
+                Learn::Wait { noisy, hid, .. } => {
+                    if c.pressed && hid.is_none() && !noisy.contains(&c.trigger) && self.soft_confirm.is_none() {
+                        *hid = Some((c.trigger, Instant::now()));
+                    }
+                }
+                Learn::Off => {}
+            }
+        }
+        // Keyboard events: from the hook while another window is in front, from this
+        // window's own input while it is focused (never both, to avoid duplicates).
+        let focused = ctx.input(|i| i.focused);
+        // While a key is being captured (even with another window in front), G-key actions
+        // are off so they don't end up in a recording. The background app itself turns them
+        // off whenever this window is in front.
+        let want_pause = !matches!(self.learn, Learn::Off) || !matches!(self.capture, Capture::Off);
+        match (want_pause, self.paused_daemon) {
+            // Re-sent every 2 s, so a background app started later also pauses.
+            (true, last) if last.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) => {
+                win::notify_daemon(win::MSG_PAUSE, 1);
+                self.paused_daemon = Some(Instant::now());
+            }
+            (false, Some(_)) => {
+                win::notify_daemon(win::MSG_PAUSE, 0);
+                self.paused_daemon = None;
+            }
+            _ => {}
+        }
+        let hooked: Vec<HookKey> = self.hook_rx.try_iter().collect();
+        let mut keys_in = if focused { Vec::new() } else { hooked };
+        keys_in.extend(self.window_keys(ctx));
+        if (!matches!(self.learn, Learn::Off) || !matches!(self.capture, Capture::Off)) && self.soft_confirm.is_none() {
+            // Keep buttons and text boxes from reacting to the keys being captured.
+            ctx.memory_mut(|m| {
+                m.stop_text_input();
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+        for k in keys_in {
+            if k.pressed {
+                self.last_input = Some((keys::vk_name(k.vk), Instant::now()));
+            }
+            if let Some(n) = self.key_name_for(&Trigger::Vk(k.vk)) {
+                if k.pressed { self.lit.insert(n); } else { self.lit.remove(&n); }
+            }
+            if k.pressed && !matches!(self.learn, Learn::Off) {
+                self.learn_seen.push(format!("Key {}", keys::vk_name(k.vk)));
+            }
+            if let Learn::Wait { vk, .. } = &mut self.learn {
+                // Keys typed into the "is your keyboard still typing?" box are not candidates.
+                if k.pressed && vk.is_none() && self.soft_confirm.is_none() {
+                    *vk = Some((k.vk, Instant::now()));
+                }
+                continue;
+            }
+            match &mut self.capture {
+                Capture::Combo { downs, held } => {
+                    if k.pressed {
+                        if held.insert(k.vk) && !downs.contains(&k.vk) {
+                            downs.push(k.vk);
+                        }
+                    } else {
+                        held.remove(&k.vk);
+                        if held.is_empty() && !downs.is_empty() {
+                            let combo = keys::combo_name(downs);
+                            self.capture = Capture::Off;
+                            if let Some(Action::Remap { combo: c, .. }) = self.current_action_mut() {
+                                *c = combo;
+                            }
+                            self.dirty = true;
+                        }
+                    }
+                }
+                Capture::Record { steps, last, held } => {
+                    // A G key's own key (e.g. F13 set in iCUE) is never recorded.
+                    if self.cfg.keys.iter().any(|g| g.trigger == Some(Trigger::Vk(k.vk))) {
+                        continue;
+                    }
+                    if k.pressed && !held.insert(k.vk) {
+                        continue; // auto-repeat
+                    }
+                    if !k.pressed && !held.remove(&k.vk) {
+                        continue;
+                    }
+                    if self.record_delays {
+                        if let Some(t) = *last {
+                            let d = k.time.wrapping_sub(t);
+                            if d > 0 {
+                                steps.push(Step::Delay(d.min(60_000)));
+                            }
+                        }
+                    }
+                    *last = Some(k.time);
+                    steps.push(if k.pressed { Step::KeyDown(k.vk) } else { Step::KeyUp(k.vk) });
+                }
+                Capture::StepKey { idx } => {
+                    if !k.pressed {
+                        continue;
+                    }
+                    let idx = *idx;
+                    if let Some(g) = self.g_key_for_vk(k.vk) {
+                        self.status = format!("{g} can't be a macro step key. Press another key.");
+                        continue;
+                    }
+                    self.capture = Capture::Off;
+                    if let Some(Action::Macro { steps, .. }) = self.current_action_mut() {
+                        if let Some(Step::KeyDown(v) | Step::KeyUp(v)) = steps.get_mut(idx) {
+                            *v = k.vk;
+                        }
+                    }
+                    self.dirty = true;
+                }
+                Capture::Off => {}
+            }
+        }
+        // Learn state transitions
+        let now = Instant::now();
+        match std::mem::replace(&mut self.learn, Learn::Off) {
+            Learn::Baseline { key, until, noisy } if now >= until => {
+                self.learn = Learn::Wait { key, noisy, hid: None, vk: None };
+            }
+            // A Corsair HID press always wins (G keys only ever report this way).
+            Learn::Wait { key, hid: Some((t, at)), .. } if now.duration_since(at) > Duration::from_millis(150) => {
+                self.finish_learn(key, Some(t));
+            }
+            // Only a normal key and no HID at all: e.g. a G key that iCUE maps to F13.
+            Learn::Wait { key, hid: None, vk: Some((v, at)), .. } if now.duration_since(at) > Duration::from_millis(400) => {
+                self.finish_learn(key, Some(Trigger::Vk(v)));
+            }
+            other => self.learn = other,
+        }
+        if let Some(sc) = &self.soft_confirm {
+            if now >= sc.deadline {
+                self.soft_confirm = None;
+                self.set_software_mode(false);
+                self.status = "Software mode reverted (not confirmed).".into();
+            }
+        }
+    }
+
+    /// Turn software mode on/off (applied by both this window and the background app).
+    /// Turning it on starts the "is your keyboard still typing?" check.
+    fn set_software_mode(&mut self, on: bool) {
+        self.cfg.software_mode = on;
+        self.hid.want_software.store(on, std::sync::atomic::Ordering::Relaxed);
+        self.save();
+        if on {
+            self.soft_confirm = Some(SoftConfirm { deadline: Instant::now() + Duration::from_secs(20), typed: String::new() });
+        }
+    }
+
+    fn current_action_mut(&mut self) -> Option<&mut Action> {
+        let key = self.cfg.keys.get(self.sel_key)?.name.clone();
+        let p = self.cfg.profiles.get_mut(self.sel_profile)?;
+        Some(p.bindings.entry(key).or_default())
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        win::stop_thread(self.hook_tid);
+        self.hid.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if self.dirty {
+            // Never lose changes when the window is closed, but never save a step without a key.
+            for p in &mut self.cfg.profiles {
+                for a in p.bindings.values_mut() {
+                    if let Action::Macro { steps, .. } = a {
+                        steps.retain(|s| !matches!(s, Step::KeyDown(0) | Step::KeyUp(0)));
+                    }
+                }
+            }
+            self.save();
+        }
+        if self.paused_daemon.is_some() {
+            win::notify_daemon(win::MSG_PAUSE, 0);
+        }
+    }
+}
+
+/// Always G1..G6 (plus any extras), sorted by number.
+fn normalize_keys(cfg: &mut Config) {
+    for i in 1..=6 {
+        let n = format!("G{i}");
+        if !cfg.keys.iter().any(|k| k.name == n) {
+            cfg.keys.push(KeyDef { name: n, trigger: None });
+        }
+    }
+    let num = |k: &KeyDef| k.name.trim_start_matches('G').parse::<u32>().unwrap_or(u32::MAX);
+    cfg.keys.sort_by_key(num);
+}
+
+fn egui_key_to_vk(k: egui::Key) -> Option<u16> {
+    use egui::Key::*;
+    Some(match k {
+        ArrowDown => 0x28, ArrowLeft => 0x25, ArrowRight => 0x27, ArrowUp => 0x26,
+        Escape => 0x1B, Tab => 0x09, Backspace => 0x08, Enter => 0x0D, Space => 0x20,
+        Insert => 0x2D, Delete => 0x2E, Home => 0x24, End => 0x23, PageUp => 0x21, PageDown => 0x22,
+        Comma => 0xBC, Backslash | Pipe => 0xDC, Slash | Questionmark => 0xBF,
+        OpenBracket | OpenCurlyBracket => 0xDB, CloseBracket | CloseCurlyBracket => 0xDD,
+        Backtick => 0xC0, Minus => 0xBD, Period => 0xBE, Plus | Equals => 0xBB,
+        Semicolon | Colon => 0xBA, Quote => 0xDE,
+        BrowserBack => 0xA6, BrowserForward => 0xA7, BrowserRefresh => 0xA8, BrowserHome => 0xAC,
+        MediaPlayPause => 0xB3, MediaTrackNext => 0xB0, MediaTrackPrevious => 0xB1,
+        _ => return keys::parse_key(k.name()), // letters, digits ("0"..), F1..F24
+    })
+}
+
+fn step_label(s: &Step) -> String {
+    match s {
+        Step::KeyDown(0) => "down ?".into(),
+        Step::KeyUp(0) => "up ?".into(),
+        Step::KeyDown(v) => format!("down {}", keys::vk_name(*v)),
+        Step::KeyUp(v) => format!("up {}", keys::vk_name(*v)),
+        Step::Tap(c) => format!("Tap {c}"),
+        Step::Text(t) => format!("Text \"{t}\""),
+        Step::Delay(ms) => format!("Wait {ms} ms"),
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
+        self.pump(ctx);
+        // Autosave: apply changes ~0.6 s after they are made (not mid-capture).
+        // Viewing a key creates an empty "None" entry; drop those so they never count as edits.
+        for p in &mut self.cfg.profiles {
+            p.bindings.retain(|_, a| *a != Action::None);
+        }
+        // Every edit restarts the timer, so typing (e.g. an app name) saves once you pause.
+        let snap = serde_json::to_string(&self.cfg).unwrap_or_default();
+        if snap != self.snapshot {
+            self.snapshot = snap;
+            self.dirty = true;
+            self.dirty_since = Some(Instant::now());
+        }
+        if self.dirty && matches!(self.capture, Capture::Off) && self.first_alert().is_none() {
+            if self.dirty_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(1000) {
+                self.save();
+            }
+        }
+        let busy = self.dirty || !matches!(self.learn, Learn::Off) || !matches!(self.capture, Capture::Off) || self.soft_confirm.is_some();
+        ctx.request_repaint_after(Duration::from_millis(if busy { 50 } else { 1000 }));
+
+        // ---------- Top bar ----------
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.add_space(4.0);
+            let icue_running = self.hid.status.lock().unwrap().icue_running;
+            ui.horizontal(|ui| {
+                let st = self.hid.status.lock().unwrap();
+                let kb = if st.keyboards.is_empty() {
+                    "No Corsair keyboard detected".to_string()
+                } else {
+                    st.keyboards.iter().map(|k| format!("{}{}", k.name, if k.bragi { "" } else { " (legacy)" })).collect::<Vec<_>>().join(", ")
+                };
+                                drop(st);
+                ui.strong(kb);
+                ui.separator();
+                let running = !win::daemon_window().is_null();
+                ui.label(if running { "Background app: running" } else { "Background app: stopped" });
+                if !running && ui.button("Start").clicked() {
+                    if let Ok(exe) = std::env::current_exe() {
+                        win::shell_open(&exe.with_file_name("infamous-kb.exe").to_string_lossy(), "");
+                    }
+                }
+            });
+            if icue_running && self.cfg.pause_when_icue {
+                ui.colored_label(egui::Color32::from_rgb(230, 180, 80), "iCUE is running, so Infamous KB mappings are off (iCUE has priority). Learning and editing still work.");
+            } else if icue_running {
+                ui.small("iCUE is running: keys are read alongside it. Clear the G-key actions in iCUE so they don't also fire.");
+            }
+            ui.horizontal_wrapped(|ui| {
+                match (self.dirty, self.first_alert()) {
+                    (true, Some(at)) => {
+                        ui.colored_label(egui::Color32::from_rgb(255, 170, 60), format!("Not saved: {at} has no key (!)"));
+                    }
+                    (true, None) => {
+                        ui.label("Saving...");
+                    }
+                    _ => {
+                        ui.label("All changes saved");
+                    }
+                }
+                if ui.checkbox(&mut self.autostart, "Start with Windows").changed() {
+                    if let Ok(exe) = std::env::current_exe() {
+                        win::set_autostart(self.autostart, &exe.with_file_name("infamous-kb.exe"));
+                    }
+                }
+                let mut sw = self.cfg.software_mode;
+                let resp = ui
+                    .checkbox(&mut sw, "Software mode when iCUE is closed")
+                    .on_hover_text("Needed for G keys to report anything without iCUE. Re-sent every 2 s; reverts to hardware mode on exit.");
+                if resp.changed() {
+                    self.set_software_mode(sw);
+                }
+                if ui.checkbox(&mut self.cfg.suppress_vk_triggers, "Swallow trigger keys").on_hover_text("When a normal key (e.g. F13) is a trigger, don't pass it on to apps").changed() {
+                    self.dirty = true;
+                }
+                if ui
+                    .checkbox(&mut self.cfg.pause_when_icue, "Turn off while iCUE runs")
+                    .on_hover_text("Give iCUE priority: all Infamous KB mappings stop while iCUE.exe is running and resume when it exits")
+                    .changed()
+                {
+                    self.dirty = true;
+                }
+                ui.label(&self.status);
+            });
+            ui.add_space(4.0);
+        });
+
+        // ---------- Keys list ----------
+        egui::Panel::left("keys").resizable(false).exact_size(260.0).show(ui, |ui| {
+            ui.heading("G keys");
+            ui.label("Pick a key to set what it does.");
+            ui.add_space(4.0);
+            let learning_key = match &self.learn {
+                Learn::Baseline { key, .. } | Learn::Wait { key, .. } => Some(*key),
+                Learn::Off => None,
+            };
+            for (i, k) in self.cfg.keys.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let lit = self.lit.contains(&k.name);
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 4.0, if lit { egui::Color32::LIGHT_GREEN } else { egui::Color32::from_gray(70) });
+                    if ui.selectable_label(self.sel_key == i, egui::RichText::new(&k.name).strong()).clicked() {
+                        self.sel_key = i;
+                    }
+                    if learning_key == Some(i) {
+                        ui.colored_label(egui::Color32::from_rgb(120, 200, 255), egui::RichText::new("press it now").small());
+                    } else if k.trigger.is_none() {
+                        ui.colored_label(egui::Color32::from_rgb(230, 180, 80), egui::RichText::new("not set up").small());
+                    } else {
+                        ui.small("ready").on_hover_text(k.trigger.as_ref().map(|t| t.describe()).unwrap_or_default());
+                    }
+                });
+            }
+            ui.add_space(8.0);
+            let (icue, sw_active) = {
+                let st = self.hid.status.lock().unwrap();
+                (st.icue_running, st.software_mode_active)
+            };
+            let g_keys_silent = !icue && !sw_active;
+            if let Some(i) = learning_key {
+                ui.colored_label(egui::Color32::from_rgb(120, 200, 255), egui::RichText::new(format!("Press {} now", self.cfg.keys[i].name)).strong());
+                for s in self.learn_seen.iter().rev().take(3) {
+                    ui.small(format!("seen: {s}"));
+                }
+                let waited = self.learn_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                if g_keys_silent {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 180, 80),
+                        "The keyboard is in hardware mode (iCUE closed, software mode off), so G keys send nothing.",
+                    );
+                    if !self.cfg.software_mode && self.soft_confirm.is_none() && ui.button("Turn on software mode").clicked() {
+                        self.set_software_mode(true);
+                    }
+                } else if waited >= 8 {
+                    ui.small("Nothing received yet. Press the key again.");
+                }
+                if ui.button("Cancel").clicked() {
+                    self.wizard = false;
+                    self.learn = Learn::Off;
+                }
+            } else {
+                let all_set = self.cfg.keys.iter().all(|k| k.trigger.is_some());
+                if g_keys_silent {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 180, 80),
+                        "G keys are silent in hardware mode. Turn on \"Software mode when iCUE is closed\" (or start iCUE).",
+                    );
+                }
+                let label = if all_set { "Redo G-key setup" } else { "Set up G keys" };
+                let btn = egui::Button::new(if all_set { egui::RichText::new(label) } else { egui::RichText::new(label).strong() });
+                if ui.add(btn).on_hover_text("Press G1 to G6 once, in order, so the app knows each key").clicked() {
+                    self.wizard = true;
+                    self.sel_key = 0;
+                    self.start_learn(0);
+                }
+            }
+            ui.add_space(4.0);
+            match &self.last_input {
+                Some((what, at)) if at.elapsed() < Duration::from_secs(10) => {
+                    ui.small(format!("Last key seen: {what}"));
+                }
+                _ => {
+                    ui.small("Last key seen: none in the last 10 s");
+                }
+            }
+            ui.add_space(4.0);
+            ui.small("G-key actions are off while this window is in front. Use \"Test in 3 s\" to try one.");
+        });
+
+        // ---------- Profile + action editor ----------
+        egui::CentralPanel::default().show(ui, |ui| {
+            self.profile_bar(ui);
+            ui.separator();
+            if self.cfg.keys.is_empty() {
+                ui.label("Add a key on the left.");
+                return;
+            }
+            self.action_editor(ui);
+        });
+
+        // ---------- Software mode confirmation ----------
+        if let Some(sc) = &mut self.soft_confirm {
+            let left = sc.deadline.saturating_duration_since(Instant::now()).as_secs();
+            let mut confirmed = false;
+            egui::Window::new("Is your keyboard still typing?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label("Software mode is on. Type \"ok\" below with the Corsair keyboard to keep it.");
+                ui.label(format!("Reverting automatically in {left} s."));
+                let r = ui.text_edit_singleline(&mut sc.typed);
+                r.request_focus();
+                confirmed = sc.typed.trim().eq_ignore_ascii_case("ok");
+            });
+            if confirmed {
+                self.soft_confirm = None;
+                self.status = "Software mode kept.".into();
+            }
+        }
+    }
+}
+
+impl App {
+    fn profile_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Profile:");
+            let before = self.sel_profile;
+            egui::ComboBox::from_id_salt("profile")
+                .selected_text(self.cfg.profiles.get(self.sel_profile).map(|p| p.name.as_str()).unwrap_or(""))
+                .show_ui(ui, |ui| {
+                    for (i, p) in self.cfg.profiles.iter().enumerate() {
+                        let label = if p.name == self.cfg.default_profile { format!("{} (default)", p.name) } else { p.name.clone() };
+                        ui.selectable_value(&mut self.sel_profile, i, label);
+                    }
+                });
+            if before != self.sel_profile {
+                self.sync_apps_text();
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.new_profile_name).hint_text("new profile name").desired_width(130.0));
+            let name = self.new_profile_name.trim().to_string();
+            let valid = !name.is_empty() && self.cfg.profile(&name).is_none();
+            if ui.add_enabled(valid, egui::Button::new("New")).clicked() {
+                self.cfg.profiles.push(Profile { name: name.clone(), apps: vec![], bindings: BTreeMap::new() });
+                self.sel_profile = self.cfg.profiles.len() - 1;
+                self.new_profile_name.clear();
+                self.sync_apps_text();
+                self.dirty = true;
+            }
+            if ui.add_enabled(valid, egui::Button::new("Copy")).clicked() {
+                let mut p = self.cfg.profiles[self.sel_profile].clone();
+                p.name = name.clone();
+                p.apps.clear();
+                self.cfg.profiles.push(p);
+                self.sel_profile = self.cfg.profiles.len() - 1;
+                self.new_profile_name.clear();
+                self.sync_apps_text();
+                self.dirty = true;
+            }
+            if ui.add_enabled(valid, egui::Button::new("Rename")).clicked() {
+                let old = std::mem::replace(&mut self.cfg.profiles[self.sel_profile].name, name.clone());
+                if self.cfg.default_profile == old {
+                    self.cfg.default_profile = name.clone();
+                }
+                self.new_profile_name.clear();
+                self.dirty = true;
+            }
+            let is_default = self.cfg.profiles[self.sel_profile].name == self.cfg.default_profile;
+            if ui.add_enabled(!is_default, egui::Button::new("Make default")).clicked() {
+                self.cfg.default_profile = self.cfg.profiles[self.sel_profile].name.clone();
+                self.dirty = true;
+            }
+            if ui.add_enabled(!is_default && self.cfg.profiles.len() > 1, egui::Button::new("Delete")).clicked() {
+                self.cfg.profiles.remove(self.sel_profile);
+                self.sel_profile = 0;
+                self.sync_apps_text();
+                self.dirty = true;
+            }
+        });
+        if self.cfg.profiles[self.sel_profile].name == self.cfg.default_profile {
+            ui.label("Default profile: active in every app that has no profile of its own (global).");
+            if !self.cfg.profiles[self.sel_profile].apps.is_empty() {
+                // App lists do nothing on the default profile; drop them to avoid confusion.
+                self.cfg.profiles[self.sel_profile].apps.clear();
+                self.apps_text.clear();
+            }
+            ui.horizontal(|ui| {
+                ui.label("Different keys in one app?");
+                self.app_picker(ui, "Make a profile for an app...", BrowseFor::NewProfile);
+            });
+            let others: Vec<String> = self
+                .cfg
+                .profiles
+                .iter()
+                .filter(|p| !p.apps.is_empty())
+                .map(|p| format!("{} ({})", p.name, p.apps.join(", ")))
+                .collect();
+            if !others.is_empty() {
+                ui.label(format!("App profiles: {}", others.join("; ")));
+            }
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label("Activate for apps:");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.apps_text).hint_text("game.exe, obs64.exe").desired_width(300.0));
+            if r.changed() {
+                self.cfg.profiles[self.sel_profile].apps =
+                    self.apps_text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+                self.dirty = true;
+            }
+            let name = self.cfg.profiles[self.sel_profile].name.clone();
+            self.app_picker(ui, "Add open app...", BrowseFor::AddTo(name));
+        });
+        if self.cfg.profiles[self.sel_profile].apps.is_empty() {
+            ui.label("No apps yet: this profile is only used when picked from the tray menu or a Switch profile key.");
+        }
+    }
+
+    /// Drop-down of apps that have a window open right now, plus a Browse button for any
+    /// program on disk. The chosen app is used for `what`.
+    fn app_picker(&mut self, ui: &mut egui::Ui, label: &str, what: BrowseFor) {
+        let mut picked = None;
+        let resp = egui::ComboBox::from_id_salt(label).selected_text(label).width(200.0).show_ui(ui, |ui| {
+            let stale = self.running_at.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
+            if stale {
+                self.running = win::running_apps();
+                self.running_at = Some(Instant::now());
+            }
+            if self.running.is_empty() {
+                ui.label("No app windows found");
+            }
+            for exe in &self.running {
+                if ui.selectable_label(false, exe).clicked() {
+                    picked = Some(exe.clone());
+                }
+            }
+        });
+        if resp.inner.is_none() {
+            // Closed: refresh next time it opens.
+            self.running_at = None;
+        }
+        let browsing = self.browse.is_some();
+        if ui
+            .add_enabled(!browsing, egui::Button::new("Browse..."))
+            .on_hover_text("Pick the app's .exe file, for apps that aren't open right now")
+            .clicked()
+        {
+            let (tx, rx) = channel();
+            let owner = win::find_editor_window() as isize;
+            let c = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(win::browse_exe(owner));
+                c.request_repaint();
+            });
+            self.browse = Some((what.clone(), rx));
+        }
+        if let Some(exe) = picked {
+            self.use_app(what, exe);
+        }
+    }
+
+    /// Apply an app chosen in a picker.
+    fn use_app(&mut self, what: BrowseFor, exe: String) {
+        match what {
+            BrowseFor::NewProfile => {
+                // Start from a copy of the default profile's keys, active only in that app.
+                let base = exe.strip_suffix(".exe").or_else(|| exe.strip_suffix(".EXE")).unwrap_or(&exe).to_string();
+                let mut name = base.clone();
+                let mut n = 2;
+                while self.cfg.profile(&name).is_some() {
+                    name = format!("{base} {n}");
+                    n += 1;
+                }
+                let mut p = self.cfg.profile(&self.cfg.default_profile).cloned().unwrap_or_else(|| Profile {
+                    name: String::new(),
+                    apps: vec![],
+                    bindings: BTreeMap::new(),
+                });
+                p.name = name;
+                p.apps = vec![exe];
+                self.cfg.profiles.push(p);
+                self.sel_profile = self.cfg.profiles.len() - 1;
+            }
+            BrowseFor::AddTo(profile) => {
+                let Some(i) = self.cfg.profiles.iter().position(|p| p.name == profile) else { return };
+                let apps = &mut self.cfg.profiles[i].apps;
+                if !apps.iter().any(|a| a.eq_ignore_ascii_case(&exe)) {
+                    apps.push(exe);
+                }
+            }
+        }
+        self.sync_apps_text();
+        self.dirty = true;
+    }
+
+    fn action_editor(&mut self, ui: &mut egui::Ui) {
+        let key_name = self.cfg.keys[self.sel_key].name.clone();
+        let profile_names: Vec<String> = self.cfg.profiles.iter().map(|p| p.name.clone()).collect();
+        ui.heading(format!("{key_name} in \"{}\"", profile_names[self.sel_profile]));
+        let capturing = !matches!(self.capture, Capture::Off);
+        let capturing_step = if let Capture::StepKey { idx } = self.capture { Some(idx) } else { None };
+        // Normal keys that G keys send (iCUE-style F13 etc.): not allowed as step keys.
+        let g_vks: Vec<(u16, String)> = self
+            .cfg
+            .keys
+            .iter()
+            .filter_map(|k| match k.trigger {
+                Some(Trigger::Vk(v)) => Some((v, k.name.clone())),
+                _ => None,
+            })
+            .collect();
+        let record_delays = &mut self.record_delays;
+        let mut start_capture = None;
+        let mut stop_record = false;
+        let mut cancel_capture = false;
+        let mut changed = false;
+        let recording_steps: Option<Vec<Step>> = if let Capture::Record { steps, .. } = &self.capture { Some(steps.clone()) } else { None };
+        let action = self.cfg.profiles[self.sel_profile].bindings.entry(key_name.clone()).or_default();
+
+        ui.horizontal(|ui| {
+            ui.label("Action:");
+            let mut kind = action.kind();
+            egui::ComboBox::from_id_salt("kind").selected_text(kind).show_ui(ui, |ui| {
+                for k in Action::KINDS {
+                    ui.selectable_value(&mut kind, k, k);
+                }
+            });
+            if kind != action.kind() {
+                *action = Action::from_kind(kind);
+                changed = true;
+            }
+        });
+        ui.add_space(6.0);
+
+        match action {
+            Action::None => {
+                ui.label("This key does nothing in this profile.");
+            }
+            Action::Remap { combo, toggle, delay_ms, release_after_ms } => {
+                ui.horizontal(|ui| {
+                    ui.label("Mode:");
+                    changed |= ui.radio_value(toggle, false, "Hold").on_hover_text("Held down for as long as the G key is held").changed();
+                    changed |= ui.radio_value(toggle, true, "Toggle hold").on_hover_text("Press G once to hold the key down, press again to release it").changed();
+                });
+                ui.label(if *toggle {
+                    "Press the G key to latch this key down; press it again to release. Also released on profile change or pause."
+                } else {
+                    "Acts like this key or shortcut, held for as long as the G key is held."
+                });
+                ui.horizontal(|ui| {
+                    changed |= ui.add(egui::TextEdit::singleline(combo).hint_text("e.g. Ctrl+Shift+Esc, F13, VolumeUp").desired_width(260.0)).changed();
+                    if capturing {
+                        ui.label("press the shortcut...");
+                    } else if ui.button("Capture").clicked() {
+                        start_capture = Some(Capture::Combo { downs: vec![], held: HashSet::new() });
+                    }
+                });
+                if !combo.is_empty() {
+                    if let Err(e) = keys::parse_combo(combo) {
+                        ui.colored_label(egui::Color32::LIGHT_RED, e);
+                    }
+                }
+                ui.small("Media: PlayPause, NextTrack, PrevTrack, StopMedia, VolumeUp, VolumeDown, Mute");
+                ui.add_space(4.0);
+                egui::Grid::new("remap_delays").num_columns(2).show(ui, |ui| {
+                    ui.label("Delay before press:");
+                    changed |= ui
+                        .add(egui::DragValue::new(delay_ms).range(0..=60_000).speed(5).suffix(" ms"))
+                        .on_hover_text("Wait this long after the G key goes down before pressing (0 = immediately)")
+                        .changed();
+                    ui.end_row();
+                    if *toggle {
+                        ui.label("Auto-release after:");
+                        changed |= ui
+                            .add(egui::DragValue::new(release_after_ms).range(0..=3_600_000).speed(10).suffix(" ms"))
+                            .on_hover_text("Release the latched key automatically after this long (0 = stay down until G is pressed again)")
+                            .changed();
+                        ui.end_row();
+                    }
+                });
+            }
+            Action::Macro { steps, repeat, repeat_delay_ms } => {
+                ui.horizontal(|ui| {
+                    ui.label("Playback:");
+                    changed |= ui.radio_value(repeat, Repeat::Once, "Once").changed();
+                    changed |= ui.radio_value(repeat, Repeat::WhileHeld, "Repeat while held").changed();
+                    changed |= ui.radio_value(repeat, Repeat::Toggle, "Toggle repeat").changed();
+                });
+                if *repeat != Repeat::Once {
+                    ui.horizontal(|ui| {
+                        ui.label("Delay between repeats:");
+                        changed |= ui.add(egui::DragValue::new(repeat_delay_ms).range(0..=600_000).speed(5).suffix(" ms")).changed();
+                    });
+                }
+                ui.horizontal(|ui| {
+                    if let Some(rec) = &recording_steps {
+                        if ui.button("Stop recording").clicked() {
+                            stop_record = true;
+                        }
+                        let tail: Vec<String> = rec.iter().rev().take(6).rev().map(step_label).collect();
+                        ui.label(format!("recording... {} events  {}", rec.len(), tail.join(", ")));
+                    } else {
+                        if ui.button("Record").on_hover_text("Records keystrokes (replaces the current steps)").clicked() {
+                            start_capture = Some(Capture::Record { steps: vec![], last: None, held: HashSet::new() });
+                        }
+                        ui.checkbox(record_delays, "Record delays");
+                        if ui.button("Clear").clicked() {
+                            steps.clear();
+                            changed = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Add:");
+                    for (label, s) in [
+                        ("Tap", Step::Tap("Enter".into())),
+                        ("Key down", Step::KeyDown(0)),
+                        // Releases the most recent key still held down, if any.
+                        ("Key up", Step::KeyUp(ikb::config::last_unreleased(steps).unwrap_or(0))),
+                        ("Text", Step::Text(String::new())),
+                        ("Delay (wait)", Step::Delay(50)),
+                    ] {
+                        if ui.button(label).clicked() {
+                            steps.push(s);
+                            changed = true;
+                        }
+                    }
+                });
+                ui.separator();
+                let mut op: Option<(usize, i32)> = None; // (index, -1 up / +1 down / 0 delete)
+                let down_flags: Vec<bool> = steps.iter().map(|s| matches!(s, Step::KeyDown(_))).collect();
+                egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                    for (i, s) in steps.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.monospace(format!("{:>3}", i + 1));
+                            match s {
+                                Step::KeyDown(vk) | Step::KeyUp(vk) => {
+                                    ui.label(if down_flags[i] { "Key down" } else { "Key up" });
+                                    // 0 = no key yet. While the box has focus, what is typed is
+                                    // kept as typed (so "Ctrl" can be typed letter by letter).
+                                    let buf_id = ui.scope_id().with(("step_key_text", i));
+                                    let shown = if *vk == 0 { String::new() } else { keys::vk_name(*vk) };
+                                    let mut text = ui.data(|d| d.get_temp::<String>(buf_id)).unwrap_or(shown);
+                                    let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text("key").desired_width(110.0));
+                                    let mut problem = None;
+                                    if r.has_focus() {
+                                        let t = text.trim();
+                                        let is_g_name = t.len() > 1
+                                            && t[..1].eq_ignore_ascii_case("g")
+                                            && t[1..].chars().all(|c| c.is_ascii_digit());
+                                        if is_g_name {
+                                            problem = Some(format!("{} can't be used here", t.to_ascii_uppercase()));
+                                        } else if let Some(v) = keys::parse_key(t) {
+                                            if let Some((_, g)) = g_vks.iter().find(|(gv, _)| *gv == v) {
+                                                problem = Some(format!("that's {g}'s key"));
+                                            } else if *vk != v {
+                                                *vk = v;
+                                                changed = true;
+                                            }
+                                        } else if t.is_empty() && *vk != 0 {
+                                            *vk = 0;
+                                            changed = true;
+                                        }
+                                        ui.data_mut(|d| d.insert_temp(buf_id, text));
+                                    } else {
+                                        ui.data_mut(|d| d.remove::<String>(buf_id));
+                                    }
+                                    if capturing_step == Some(i) {
+                                        if ui.button("press a key... (click to cancel)").clicked() {
+                                            cancel_capture = true;
+                                        }
+                                    } else if ui
+                                        .add_enabled(!capturing, egui::Button::new("Press"))
+                                        .on_hover_text("Click, then press the key (Ctrl, Alt, Shift and others work too)")
+                                        .clicked()
+                                    {
+                                        start_capture = Some(Capture::StepKey { idx: i });
+                                    }
+                                    if let Some(p) = problem {
+                                        ui.colored_label(egui::Color32::LIGHT_RED, p);
+                                    } else if *vk == 0 && !r.has_focus() && capturing_step != Some(i) {
+                                        ui.colored_label(egui::Color32::from_rgb(255, 170, 60), egui::RichText::new("!").strong())
+                                            .on_hover_text("No key set. Changes are not saved until every step has a key.");
+                                    }
+                                }
+                                Step::Tap(c) => {
+                                    ui.label("Tap");
+                                    changed |= ui.add(egui::TextEdit::singleline(c).desired_width(160.0)).changed();
+                                    if keys::parse_combo(c).is_err() {
+                                        ui.colored_label(egui::Color32::LIGHT_RED, "?");
+                                    }
+                                }
+                                Step::Text(t) => {
+                                    ui.label("Text");
+                                    changed |= ui.add(egui::TextEdit::singleline(t).desired_width(240.0)).changed();
+                                }
+                                Step::Delay(ms) => {
+                                    ui.label("Wait");
+                                    changed |= ui.add(egui::DragValue::new(ms).range(0..=60_000).suffix(" ms")).changed();
+                                }
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("x").clicked() { op = Some((i, 0)); }
+                                if ui.small_button("down").clicked() { op = Some((i, 1)); }
+                                if ui.small_button("up").clicked() { op = Some((i, -1)); }
+                            });
+                        });
+                    }
+                    if steps.is_empty() {
+                        ui.label("No steps yet. Record or add some.");
+                    }
+                });
+                if let Some((i, d)) = op {
+                    // Step numbers change: a key capture in progress would land on the wrong step.
+                    if capturing_step.is_some() {
+                        cancel_capture = true;
+                    }
+                    match d {
+                        0 => { steps.remove(i); }
+                        -1 if i > 0 => steps.swap(i, i - 1),
+                        1 if i + 1 < steps.len() => steps.swap(i, i + 1),
+                        _ => {}
+                    }
+                    changed = true;
+                }
+            }
+            Action::Text { text } => {
+                ui.label("Types this text (any language/emoji; new lines press Enter).");
+                changed |= ui.add(egui::TextEdit::multiline(text).desired_rows(6).desired_width(f32::INFINITY)).changed();
+            }
+            Action::Launch { path, args } => {
+                egui::Grid::new("launch").num_columns(2).show(ui, |ui| {
+                    ui.label("Program:");
+                    changed |= ui.add(egui::TextEdit::singleline(path).hint_text(r"C:\Program Files\App\app.exe").desired_width(420.0)).changed();
+                    ui.end_row();
+                    ui.label("Arguments:");
+                    changed |= ui.add(egui::TextEdit::singleline(args).desired_width(420.0)).changed();
+                    ui.end_row();
+                });
+            }
+            Action::Open { target } => {
+                ui.label("Opens a website, file or folder with its default app.");
+                changed |= ui.add(egui::TextEdit::singleline(target).hint_text("https://... or C:\\path").desired_width(420.0)).changed();
+            }
+            Action::SwitchProfile { name } => {
+                egui::ComboBox::from_id_salt("target_profile").selected_text(name.as_str()).show_ui(ui, |ui| {
+                    for n in &profile_names {
+                        changed |= ui.selectable_value(name, n.clone(), n).changed();
+                    }
+                });
+            }
+            Action::NextProfile => {
+                ui.label("Cycles through profiles in order.");
+            }
+        }
+
+        // Test button for one-shot actions.
+        ui.add_space(8.0);
+        let action = action.clone();
+        if !matches!(action, Action::None | Action::SwitchProfile { .. } | Action::NextProfile) {
+            if ui.button("Test in 3 s").on_hover_text("Runs the action after 3 seconds so you can focus another window").clicked() {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(3));
+                    let mut cfg = Config::default();
+                    cfg.keys = vec![KeyDef { name: "T".into(), trigger: None }];
+                    let mut b = BTreeMap::new();
+                    let once = match action {
+                        Action::Macro { steps, .. } => Action::Macro { steps, repeat: Repeat::Once, repeat_delay_ms: 0 },
+                        a => a,
+                    };
+                    b.insert("T".into(), once);
+                    cfg.profiles[0].bindings = b;
+                    let mut e = ikb::engine::Engine::new(cfg);
+                    e.on_key("T", true);
+                    std::thread::sleep(Duration::from_millis(80));
+                    e.on_key("T", false);
+                    std::thread::sleep(Duration::from_secs(2));
+                    // A toggle hold would otherwise stay latched after the test.
+                    e.release_all();
+                });
+            }
+        }
+
+        if changed {
+            self.dirty = true;
+        }
+        if cancel_capture {
+            self.capture = Capture::Off;
+        }
+        if let Some(c) = start_capture {
+            self.capture = c;
+        }
+        if stop_record {
+            if let Capture::Record { mut steps, held, .. } = std::mem::replace(&mut self.capture, Capture::Off) {
+                // Close any keys still held when recording stopped.
+                for vk in held {
+                    steps.push(Step::KeyUp(vk));
+                }
+                if let Some(Action::Macro { steps: s, .. }) = self.current_action_mut() {
+                    *s = steps;
+                }
+                self.dirty = true;
+            }
+        }
+    }
+}
