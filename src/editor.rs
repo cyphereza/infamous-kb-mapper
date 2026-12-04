@@ -13,6 +13,11 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod editor_theme;
+use editor_theme as theme;
+
+const ICON_RGBA: &[u8] = include_bytes!("../assets/icon64.rgba");
+
 fn main() -> eframe::Result<()> {
     // One editor at a time: focus the existing one instead.
     unsafe {
@@ -30,9 +35,9 @@ fn main() -> eframe::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0, 600.0])
+            .with_inner_size([960.0, 660.0])
             .with_min_inner_size([700.0, 420.0])
-            .with_icon(egui::IconData { rgba: include_bytes!("../assets/icon64.rgba").to_vec(), width: 64, height: 64 }),
+            .with_icon(egui::IconData { rgba: ICON_RGBA.to_vec(), width: 64, height: 64 }),
         ..Default::default()
     };
     eframe::run_native(&win::editor_title(), options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
@@ -61,6 +66,7 @@ struct SoftConfirm {
 }
 
 struct App {
+    icon: egui::TextureHandle,
     /// Last input seen from the keyboard (for the "is anything arriving?" readout).
     last_input: Option<(String, Instant)>,
     learn_started: Option<Instant>,
@@ -110,6 +116,12 @@ enum BrowseFor {
 
 impl App {
     fn new(ctx: &egui::Context) -> App {
+        theme::apply(ctx);
+        let icon = ctx.load_texture(
+            "Infamous KB icon",
+            egui::ColorImage::from_rgba_unmultiplied([64, 64], ICON_RGBA),
+            egui::TextureOptions::LINEAR,
+        );
         let (htx, hid_rx) = channel();
         let c1 = ctx.clone();
         let hid = corsair::start(
@@ -127,6 +139,7 @@ impl App {
         hid.want_software.store(cfg.software_mode, std::sync::atomic::Ordering::Relaxed);
         hid.defer_to_daemon.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut app = App {
+            icon,
             dirty: false,
             sel_key: 0,
             sel_profile: cfg.profiles.iter().position(|p| p.name == cfg.default_profile).unwrap_or(0),
@@ -564,172 +577,86 @@ impl eframe::App for App {
         let busy = self.dirty || !matches!(self.learn, Learn::Off) || !matches!(self.capture, Capture::Off) || self.soft_confirm.is_some();
         ctx.request_repaint_after(Duration::from_millis(if busy { 50 } else { 1000 }));
 
-        // ---------- Top bar ----------
-        egui::Panel::top("top").show(ui, |ui| {
-            ui.add_space(4.0);
-            let icue_running = self.hid.status.lock().unwrap().icue_running;
-            ui.horizontal(|ui| {
-                let st = self.hid.status.lock().unwrap();
-                let kb = if st.keyboards.is_empty() {
-                    "No Corsair keyboard detected".to_string()
-                } else {
-                    st.keyboards.iter().map(|k| format!("{}{}", k.name, if k.bragi { "" } else { " (legacy)" })).collect::<Vec<_>>().join(", ")
-                };
-                                drop(st);
-                ui.strong(kb);
-                ui.separator();
-                let running = !win::daemon_window().is_null();
-                ui.label(if running { "Background app: running" } else { "Background app: stopped" });
-                if !running && ui.button("Start").clicked() {
-                    if let Ok(exe) = std::env::current_exe() {
-                        win::shell_open(&exe.with_file_name("infamous-kb.exe").to_string_lossy(), "");
-                    }
-                }
-            });
-            if icue_running && self.cfg.pause_when_icue {
-                ui.colored_label(egui::Color32::from_rgb(230, 180, 80), "iCUE is running, so Infamous KB mappings are off (iCUE has priority). Learning and editing still work.");
-            } else if icue_running {
-                ui.small("iCUE is running: keys are read alongside it. Clear the G-key actions in iCUE so they don't also fire.");
-            }
-            ui.horizontal_wrapped(|ui| {
-                match (self.dirty, self.first_alert()) {
-                    (true, Some(at)) => {
-                        ui.colored_label(egui::Color32::from_rgb(255, 170, 60), format!("Not saved: {at} has no key (!)"));
-                    }
-                    (true, None) => {
-                        ui.label("Saving...");
-                    }
-                    _ => {
-                        ui.label("All changes saved");
-                    }
-                }
-                if ui.checkbox(&mut self.autostart, "Start with Windows").changed() {
-                    if let Ok(exe) = std::env::current_exe() {
-                        win::set_autostart(self.autostart, &exe.with_file_name("infamous-kb.exe"));
-                    }
-                }
-                let mut sw = self.cfg.software_mode;
-                let resp = ui
-                    .checkbox(&mut sw, "Software mode when iCUE is closed")
-                    .on_hover_text("Needed for G keys to report anything without iCUE. Re-sent every 2 s; reverts to hardware mode on exit.");
-                if resp.changed() {
-                    self.set_software_mode(sw);
-                }
-                if ui.checkbox(&mut self.cfg.suppress_vk_triggers, "Swallow trigger keys").on_hover_text("When a normal key (e.g. F13) is a trigger, don't pass it on to apps").changed() {
-                    self.dirty = true;
-                }
-                if ui
-                    .checkbox(&mut self.cfg.pause_when_icue, "Turn off while iCUE runs")
-                    .on_hover_text("Give iCUE priority: all Infamous KB mappings stop while iCUE.exe is running and resume when it exits")
-                    .changed()
-                {
-                    self.dirty = true;
-                }
-                ui.label(&self.status);
-            });
-            ui.add_space(4.0);
-        });
+        egui::Panel::top("top")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::CHROME)
+                    .inner_margin(egui::Margin::symmetric(18, 12)),
+            )
+            .show(ui, |ui| self.header(ui));
 
-        // ---------- Keys list ----------
-        egui::Panel::left("keys").resizable(false).exact_size(260.0).show(ui, |ui| {
-            ui.heading("G keys");
-            ui.label("Pick a key to set what it does.");
-            ui.add_space(4.0);
-            let learning_key = match &self.learn {
-                Learn::Baseline { key, .. } | Learn::Wait { key, .. } => Some(*key),
-                Learn::Off => None,
-            };
-            for (i, k) in self.cfg.keys.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    let lit = self.lit.contains(&k.name);
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                    ui.painter().circle_filled(rect.center(), 4.0, if lit { egui::Color32::LIGHT_GREEN } else { egui::Color32::from_gray(70) });
-                    if ui.selectable_label(self.sel_key == i, egui::RichText::new(&k.name).strong()).clicked() {
-                        self.sel_key = i;
-                    }
-                    if learning_key == Some(i) {
-                        ui.colored_label(egui::Color32::from_rgb(120, 200, 255), egui::RichText::new("press it now").small());
-                    } else if k.trigger.is_none() {
-                        ui.colored_label(egui::Color32::from_rgb(230, 180, 80), egui::RichText::new("not set up").small());
-                    } else {
-                        ui.small("ready").on_hover_text(k.trigger.as_ref().map(|t| t.describe()).unwrap_or_default());
+        egui::Panel::bottom("status")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::CHROME)
+                    .inner_margin(egui::Margin::symmetric(18, 7)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let (saved, color) = match (self.dirty, self.first_alert()) {
+                        (true, Some(at)) => (
+                            format!("Missing key in {at}. Changes pending."),
+                            theme::WARNING,
+                        ),
+                        (true, None) => ("Saving…".into(), theme::MUTED),
+                        _ => ("All changes saved".into(), theme::SUCCESS),
+                    };
+                    ui.label(egui::RichText::new(saved).small().color(color));
+                    ui.separator();
+                    let input = match &self.last_input {
+                        Some((what, at)) if at.elapsed() < Duration::from_secs(10) => {
+                            format!("Last key seen: {what}")
+                        }
+                        _ => "Last key seen: none in the last 10 s".into(),
+                    };
+                    ui.label(egui::RichText::new(input).small().weak());
+                    if !self.status.is_empty() {
+                        ui.separator();
+                        ui.small(&self.status);
                     }
                 });
-            }
-            ui.add_space(8.0);
-            let (icue, sw_active) = {
-                let st = self.hid.status.lock().unwrap();
-                (st.icue_running, st.software_mode_active)
-            };
-            let g_keys_silent = !icue && !sw_active;
-            if let Some(i) = learning_key {
-                ui.colored_label(egui::Color32::from_rgb(120, 200, 255), egui::RichText::new(format!("Press {} now", self.cfg.keys[i].name)).strong());
-                for s in self.learn_seen.iter().rev().take(3) {
-                    ui.small(format!("seen: {s}"));
-                }
-                let waited = self.learn_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                if g_keys_silent {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(230, 180, 80),
-                        "The keyboard is in hardware mode (iCUE closed, software mode off), so G keys send nothing.",
-                    );
-                    if !self.cfg.software_mode && self.soft_confirm.is_none() && ui.button("Turn on software mode").clicked() {
-                        self.set_software_mode(true);
-                    }
-                } else if waited >= 8 {
-                    ui.small("Nothing received yet. Press the key again.");
-                }
-                if ui.button("Cancel").clicked() {
-                    self.wizard = false;
-                    self.learn = Learn::Off;
-                }
-            } else {
-                let all_set = self.cfg.keys.iter().all(|k| k.trigger.is_some());
-                if g_keys_silent {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(230, 180, 80),
-                        "G keys are silent in hardware mode. Turn on \"Software mode when iCUE is closed\" (or start iCUE).",
-                    );
-                }
-                let label = if all_set { "Redo G-key setup" } else { "Set up G keys" };
-                let btn = egui::Button::new(if all_set { egui::RichText::new(label) } else { egui::RichText::new(label).strong() });
-                if ui.add(btn).on_hover_text("Press G1 to G6 once, in order, so the app knows each key").clicked() {
-                    self.wizard = true;
-                    self.sel_key = 0;
-                    self.start_learn(0);
-                }
-            }
-            ui.add_space(4.0);
-            match &self.last_input {
-                Some((what, at)) if at.elapsed() < Duration::from_secs(10) => {
-                    ui.small(format!("Last key seen: {what}"));
-                }
-                _ => {
-                    ui.small("Last key seen: none in the last 10 s");
-                }
-            }
-            ui.add_space(4.0);
-            ui.small("G-key actions are off while this window is in front. Use \"Test in 3 s\" to try one.");
-        });
+            });
 
-        // ---------- Profile + action editor ----------
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.profile_bar(ui);
-            ui.separator();
-            if self.cfg.keys.is_empty() {
-                ui.label("Add a key on the left.");
-                return;
-            }
-            self.action_editor(ui);
-        });
+        egui::Panel::left("keys")
+            .resizable(false)
+            .exact_size(244.0)
+            .frame(egui::Frame::new().fill(theme::CHROME).inner_margin(16))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.key_picker(ui));
+            });
 
-        // ---------- Software mode confirmation ----------
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::BACKGROUND).inner_margin(18))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        theme::card().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.heading("Profiles");
+                            self.profile_bar(ui);
+                        });
+                        ui.add_space(4.0);
+                        if !self.cfg.keys.is_empty() {
+                            theme::card().show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                self.action_editor(ui);
+                            });
+                        }
+                    });
+            });
+
         if let Some(sc) = &mut self.soft_confirm {
-            let left = sc.deadline.saturating_duration_since(Instant::now()).as_secs();
+            let left = sc
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs();
             let mut confirmed = false;
             egui::Window::new("Is your keyboard still typing?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 ui.label("Software mode is on. Type \"ok\" below with the Corsair keyboard to keep it.");
-                ui.label(format!("Reverting automatically in {left} s."));
+                ui.colored_label(theme::WARNING, format!("Reverting automatically in {left} s."));
                 let r = ui.text_edit_singleline(&mut sc.typed);
                 r.request_focus();
                 confirmed = sc.typed.trim().eq_ignore_ascii_case("ok");
@@ -743,9 +670,226 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn header(&mut self, ui: &mut egui::Ui) {
+        let (keyboard, icue_running) = {
+            let status = self.hid.status.lock().unwrap();
+            let keyboard = if status.keyboards.is_empty() {
+                "No Corsair keyboard detected".to_string()
+            } else {
+                status
+                    .keyboards
+                    .iter()
+                    .map(|k| format!("{}{}", k.name, if k.bragi { "" } else { " (legacy)" }))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            (keyboard, status.icue_running)
+        };
+        let running = !win::daemon_window().is_null();
+        let (_, header) = ui.allocate_space(egui::vec2(ui.available_width(), 48.0));
+        let icon =
+            egui::Rect::from_min_size(header.min + egui::vec2(0.0, 2.0), egui::vec2(44.0, 44.0));
+        ui.place(icon, egui::Image::new((self.icon.id(), icon.size())));
+
+        let service =
+            egui::Rect::from_min_max(egui::pos2(header.right() - 224.0, header.top()), header.max);
+        let title = egui::Rect::from_min_max(
+            egui::pos2(
+                icon.right() + ui.spacing().item_spacing.x,
+                header.top() + 2.0,
+            ),
+            egui::pos2(
+                service.left() - ui.spacing().item_spacing.x,
+                header.bottom(),
+            ),
+        );
+        let mut title_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(title)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        title_ui.spacing_mut().item_spacing.y = 2.0;
+        title_ui.label(egui::RichText::new("Infamous KB").size(25.0).strong());
+        title_ui.add(egui::Label::new(egui::RichText::new(keyboard).small().weak()).truncate());
+
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(service)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            |ui| {
+                if !running && theme::primary(ui, "Start").clicked() {
+                    if let Ok(exe) = std::env::current_exe() {
+                        win::shell_open(
+                            &exe.with_file_name("infamous-kb.exe").to_string_lossy(),
+                            "",
+                        );
+                    }
+                }
+                let (label, color) = if running {
+                    ("Background app running", theme::SUCCESS)
+                } else {
+                    ("Background app stopped", theme::WARNING)
+                };
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                    .inner_margin(egui::Margin::symmetric(9, 5))
+                    .corner_radius(7)
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(label).small().color(color));
+                    });
+            },
+        );
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            self.keyboard_settings(ui);
+        });
+        if icue_running && self.cfg.pause_when_icue {
+            ui.colored_label(
+                theme::WARNING,
+                "iCUE has priority. Mappings are paused while iCUE runs.",
+            );
+        } else if icue_running {
+            ui.label(
+                egui::RichText::new("Clear G-key actions in iCUE to prevent double inputs.")
+                    .small()
+                    .weak(),
+            );
+        }
+    }
+
+    fn keyboard_settings(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .checkbox(&mut self.autostart, "Start with Windows")
+            .changed()
+        {
+            if let Ok(exe) = std::env::current_exe() {
+                win::set_autostart(self.autostart, &exe.with_file_name("infamous-kb.exe"));
+            }
+        }
+        let mut software_mode = self.cfg.software_mode;
+        if ui
+            .checkbox(&mut software_mode, "Software mode when iCUE is closed")
+            .on_hover_text("Needed for G keys to report anything without iCUE. Re-sent every 2 s; reverts to hardware mode on exit.")
+            .changed()
+        {
+            self.set_software_mode(software_mode);
+        }
+        self.dirty |= ui
+            .checkbox(&mut self.cfg.suppress_vk_triggers, "Swallow trigger keys")
+            .on_hover_text("When a normal key (e.g. F13) is a trigger, don't pass it on to apps")
+            .changed();
+        self.dirty |= ui
+            .checkbox(&mut self.cfg.pause_when_icue, "Turn off while iCUE runs")
+            .on_hover_text("Give iCUE priority: all Infamous KB mappings stop while iCUE.exe is running and resume when it exits")
+            .changed();
+    }
+
+    fn key_picker(&mut self, ui: &mut egui::Ui) {
+        ui.heading("G keys");
+        ui.add_space(2.0);
+        let learning_key = match &self.learn {
+            Learn::Baseline { key, .. } | Learn::Wait { key, .. } => Some(*key),
+            Learn::Off => None,
+        };
+        let bindings = &self.cfg.profiles[self.sel_profile].bindings;
+        for (i, key) in self.cfg.keys.iter().enumerate() {
+            let (label, color) = if self.lit.contains(&key.name) {
+                ("Pressed", theme::SUCCESS)
+            } else if learning_key == Some(i) {
+                ("Listening…", theme::ACCENT)
+            } else if key.trigger.is_none() {
+                ("Not set up", theme::WARNING)
+            } else {
+                (
+                    bindings
+                        .get(&key.name)
+                        .filter(|a| **a != Action::None)
+                        .map_or("Unassigned", Action::kind),
+                    theme::MUTED,
+                )
+            };
+            let row = egui::Button::new(
+                egui::RichText::new(&key.name)
+                    .monospace()
+                    .size(16.0)
+                    .strong(),
+            )
+            .selected(self.sel_key == i)
+            .right_text(egui::RichText::new(label).small().color(color))
+            .min_size(egui::vec2(ui.available_width(), 36.0));
+            let mut response = ui.add(row);
+            if let Some(trigger) = &key.trigger {
+                response = response.on_hover_text(trigger.describe());
+            }
+            if response.clicked() {
+                self.sel_key = i;
+            }
+        }
+        ui.separator();
+        let (icue, sw_active) = {
+            let st = self.hid.status.lock().unwrap();
+            (st.icue_running, st.software_mode_active)
+        };
+        let g_keys_silent = !icue && !sw_active;
+        if let Some(i) = learning_key {
+            ui.colored_label(
+                theme::ACCENT,
+                egui::RichText::new(format!("Press {} now", self.cfg.keys[i].name)).strong(),
+            );
+            for s in self.learn_seen.iter().rev().take(3) {
+                ui.small(format!("seen: {s}"));
+            }
+            let waited = self
+                .learn_started
+                .map(|t| t.elapsed().as_secs())
+                .unwrap_or(0);
+            if g_keys_silent {
+                ui.colored_label(
+                        theme::WARNING,
+                        "The keyboard is in hardware mode (iCUE closed, software mode off), so G keys send nothing.",
+                    );
+                if !self.cfg.software_mode
+                    && self.soft_confirm.is_none()
+                    && ui.button("Turn on software mode").clicked()
+                {
+                    self.set_software_mode(true);
+                }
+            } else if waited >= 8 {
+                ui.small("Nothing received yet. Press the key again.");
+            }
+            if ui.button("Cancel").clicked() {
+                self.wizard = false;
+                self.learn = Learn::Off;
+            }
+        } else {
+            let all_set = self.cfg.keys.iter().all(|k| k.trigger.is_some());
+            if g_keys_silent {
+                ui.colored_label(
+                        theme::WARNING,
+                        "G keys are silent in hardware mode. Turn on \"Software mode when iCUE is closed\" (or start iCUE).",
+                    );
+            }
+            let setup = if all_set {
+                ui.button("Redo G-key setup")
+            } else {
+                theme::primary(ui, "Set up G keys")
+            };
+            if setup
+                .on_hover_text("Press G1 to G6 once, in order, so the app knows each key")
+                .clicked()
+            {
+                self.wizard = true;
+                self.sel_key = 0;
+                self.start_learn(0);
+            }
+        }
+        ui.label(egui::RichText::new("G-key actions are paused while this window is in front. Use \"Test in 3 s\" to try one.").small().weak());
+    }
+
     fn profile_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.label("Profile:");
+            ui.label("Editing profile");
             let before = self.sel_profile;
             egui::ComboBox::from_id_salt("profile")
                 .selected_text(self.cfg.profiles.get(self.sel_profile).map(|p| p.name.as_str()).unwrap_or(""))
@@ -758,7 +902,9 @@ impl App {
             if before != self.sel_profile {
                 self.sync_apps_text();
             }
-            ui.add(egui::TextEdit::singleline(&mut self.new_profile_name).hint_text("new profile name").desired_width(130.0));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.new_profile_name).hint_text("Profile name").desired_width(130.0));
             let name = self.new_profile_name.trim().to_string();
             let valid = !name.is_empty() && self.cfg.profile(&name).is_none();
             if ui.add_enabled(valid, egui::Button::new("New")).clicked() {
@@ -799,14 +945,13 @@ impl App {
             }
         });
         if self.cfg.profiles[self.sel_profile].name == self.cfg.default_profile {
-            ui.label("Default profile: active in every app that has no profile of its own (global).");
+            ui.label(egui::RichText::new("The default profile applies to apps without their own profile.").weak());
             if !self.cfg.profiles[self.sel_profile].apps.is_empty() {
                 // App lists do nothing on the default profile; drop them to avoid confusion.
                 self.cfg.profiles[self.sel_profile].apps.clear();
                 self.apps_text.clear();
             }
             ui.horizontal_wrapped(|ui| {
-                ui.label("Different keys in one app?");
                 self.app_picker(ui, "Make a profile for an app...", BrowseFor::NewProfile);
             });
             let others: Vec<String> = self
@@ -918,7 +1063,7 @@ impl App {
     fn action_editor(&mut self, ui: &mut egui::Ui) {
         let key_name = self.cfg.keys[self.sel_key].name.clone();
         let profile_names: Vec<String> = self.cfg.profiles.iter().map(|p| p.name.clone()).collect();
-        ui.heading(format!("{key_name} in \"{}\"", profile_names[self.sel_profile]));
+        ui.heading(format!("{key_name} action"));
         let capturing = !matches!(self.capture, Capture::Off);
         let capturing_step = if let Capture::StepKey { idx } = self.capture { Some(idx) } else { None };
         // Normal keys that G keys send (iCUE-style F13 etc.): not allowed as step keys.
@@ -956,7 +1101,7 @@ impl App {
 
         match action {
             Action::None => {
-                ui.label("This key does nothing in this profile.");
+                ui.label(egui::RichText::new("Choose an action to assign to this key.").weak());
             }
             Action::Remap { combo, toggle, delay_ms, release_after_ms } => {
                 ui.horizontal(|ui| {
@@ -979,7 +1124,7 @@ impl App {
                 });
                 if !combo.is_empty() {
                     if let Err(e) = keys::parse_combo(combo) {
-                        ui.colored_label(egui::Color32::LIGHT_RED, e);
+                        ui.colored_label(theme::ERROR, e);
                     }
                 }
                 ui.small("Media: PlayPause, NextTrack, PrevTrack, StopMedia, VolumeUp, VolumeDown, Mute");
@@ -1016,13 +1161,13 @@ impl App {
                 }
                 ui.horizontal_wrapped(|ui| {
                     if let Some(rec) = &recording_steps {
-                        if ui.button("Stop recording").clicked() {
+                        if theme::primary(ui, "Stop recording").clicked() {
                             stop_record = true;
                         }
                         let tail: Vec<String> = rec.iter().rev().take(6).rev().map(step_label).collect();
                         ui.label(format!("recording... {} events  {}", rec.len(), tail.join(", ")));
                     } else {
-                        if ui.button("Record").on_hover_text("Records keystrokes (replaces the current steps)").clicked() {
+                        if theme::primary(ui, "Record").on_hover_text("Records keystrokes (replaces the current steps)").clicked() {
                             start_capture = Some(Capture::Record { steps: vec![], last: None, held: HashSet::new() });
                         }
                         ui.checkbox(record_delays, "Record delays");
@@ -1051,7 +1196,7 @@ impl App {
                 ui.separator();
                 let mut op: Option<(usize, i32)> = None; // (index, -1 up / +1 down / 0 delete)
                 let down_flags: Vec<bool> = steps.iter().map(|s| matches!(s, Step::KeyDown(_))).collect();
-                egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                ui.vertical(|ui| {
                     for (i, s) in steps.iter_mut().enumerate() {
                         let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
                         ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1105,9 +1250,9 @@ impl App {
                                         start_capture = Some(Capture::StepKey { idx: i });
                                     }
                                     if let Some(p) = problem {
-                                        ui.colored_label(egui::Color32::LIGHT_RED, p);
+                                        ui.colored_label(theme::ERROR, p);
                                     } else if *vk == 0 && !r.has_focus() && capturing_step != Some(i) {
-                                        ui.colored_label(egui::Color32::from_rgb(255, 170, 60), egui::RichText::new("!").strong())
+                                        ui.colored_label(theme::WARNING, egui::RichText::new("!").strong())
                                             .on_hover_text("No key set. Changes are not saved until every step has a key.");
                                     }
                                 }
@@ -1115,7 +1260,7 @@ impl App {
                                     ui.label("Tap");
                                     changed |= ui.add(egui::TextEdit::singleline(c).desired_width(ui.available_width().clamp(60.0, 160.0) - 20.0)).changed();
                                     if keys::parse_combo(c).is_err() {
-                                        ui.colored_label(egui::Color32::LIGHT_RED, "?");
+                                        ui.colored_label(theme::ERROR, "?");
                                     }
                                 }
                                 Step::Text(t) => {
@@ -1182,7 +1327,8 @@ impl App {
         ui.add_space(8.0);
         let action = action.clone();
         if !matches!(action, Action::None | Action::SwitchProfile { .. } | Action::NextProfile) {
-            if ui.button("Test in 3 s").on_hover_text("Runs the action after 3 seconds so you can focus another window").clicked() {
+            ui.separator();
+            if theme::primary(ui, "Test in 3 s").on_hover_text("Runs the action after 3 seconds so you can focus another window").clicked() {
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_secs(3));
                     let mut cfg = Config::default();
