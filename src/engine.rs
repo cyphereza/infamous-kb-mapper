@@ -90,6 +90,23 @@ impl RemapHold {
     }
 }
 
+/// A macro playing on its own thread. At most one per G key.
+pub struct MacroRun {
+    /// Set to stop it: checked before every step and every 20 ms during waits.
+    stop: AtomicBool,
+    /// Set by the macro thread when it has finished (and released its keys).
+    done: AtomicBool,
+}
+
+impl MacroRun {
+    fn active(&self) -> bool {
+        !self.done.load(Ordering::Relaxed) && !self.stop.load(Ordering::Relaxed)
+    }
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 pub struct Engine {
     pub config: Config,
     /// Profile chosen from the foreground app.
@@ -101,8 +118,8 @@ pub struct Engine {
     held: HashMap<String, Arc<RemapHold>>,
     /// Toggle-hold remaps currently latched down, per G key.
     latched: HashMap<String, Arc<RemapHold>>,
-    /// Stop flags for repeating macros, per G key.
-    running: HashMap<String, Arc<AtomicBool>>,
+    /// The macro currently playing, per G key.
+    running: HashMap<String, Arc<MacroRun>>,
     pub paused: bool,
 }
 
@@ -164,9 +181,14 @@ impl Engine {
         }
     }
 
+    /// Release toggle-held keys and stop playing macros: they belong to the profile
+    /// that started them (e.g. a game), not the app you just switched to.
     pub fn release_latched(&mut self) {
         for (_, h) in self.latched.drain() {
             h.release();
+        }
+        for (_, m) in self.running.drain() {
+            m.stop();
         }
     }
 
@@ -202,10 +224,9 @@ impl Engine {
             if let Some(h) = self.held.remove(key) {
                 h.release();
             }
-            if let Some(flag) = self.running.get(key) {
-                if self.repeat_of(key) == Some(Repeat::WhileHeld) {
-                    flag.store(true, Ordering::Relaxed);
-                    self.running.remove(key);
+            if self.repeat_of(key) == Some(Repeat::WhileHeld) {
+                if let Some(m) = self.running.remove(key) {
+                    m.stop();
                 }
             }
             return;
@@ -251,20 +272,23 @@ impl Engine {
                 }
             }
             Action::Macro { steps, repeat, repeat_delay_ms } => {
-                if let Some(flag) = self.running.remove(key) {
-                    // Second press of a toggle (or a re-press) stops the running macro.
-                    flag.store(true, Ordering::Relaxed);
-                    if repeat == Repeat::Toggle {
+                // One instance per G key: pressing it while its macro is still playing
+                // stops it right away (keys it holds are released) instead of starting
+                // another copy. So spamming the key never queues up runs.
+                if let Some(m) = self.running.remove(key) {
+                    if m.active() {
+                        m.stop();
                         return;
                     }
                 }
-                let stop = Arc::new(AtomicBool::new(false));
-                if repeat != Repeat::Once {
-                    self.running.insert(key.to_string(), stop.clone());
-                }
+                let run = Arc::new(MacroRun { stop: AtomicBool::new(false), done: AtomicBool::new(false) });
+                self.running.insert(key.to_string(), run.clone());
                 std::thread::Builder::new()
                     .stack_size(64 * 1024)
-                    .spawn(move || run_macro(&steps, repeat, repeat_delay_ms, &stop))
+                    .spawn(move || {
+                        run_macro(&steps, repeat, repeat_delay_ms, &run.stop);
+                        run.done.store(true, Ordering::Relaxed);
+                    })
                     .ok();
             }
             Action::Text { text } => {
@@ -304,8 +328,8 @@ impl Engine {
         for (_, h) in self.held.drain() {
             h.release();
         }
-        for (_, f) in self.running.drain() {
-            f.store(true, Ordering::Relaxed);
+        for (_, m) in self.running.drain() {
+            m.stop();
         }
     }
 }
@@ -360,5 +384,79 @@ pub fn run_macro(steps: &[Step], repeat: Repeat, repeat_delay_ms: u32, stop: &At
     // Never leave keys stuck down.
     for vk in down.into_iter().rev() {
         keys::key_up(vk);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{KeyDef, Profile};
+    use std::collections::BTreeMap;
+
+    /// Engine whose G1 plays a macro that only waits (sends no keys).
+    fn engine(repeat: Repeat) -> Engine {
+        let mut cfg = Config::default();
+        cfg.keys = vec![KeyDef { name: "G1".into(), trigger: None }];
+        let mut b = BTreeMap::new();
+        b.insert("G1".to_string(), Action::Macro { steps: vec![Step::Delay(5000)], repeat, repeat_delay_ms: 0 });
+        cfg.profiles = vec![Profile { name: "Default".into(), apps: vec![], bindings: b }];
+        Engine::new(cfg)
+    }
+
+    fn tap(e: &mut Engine) {
+        e.on_key("G1", true);
+        e.on_key("G1", false);
+    }
+
+    /// Wait for the run to finish; returns how long that took.
+    fn finish_time(run: &Arc<MacroRun>) -> Duration {
+        let t = Instant::now();
+        while !run.done.load(Ordering::Relaxed) {
+            assert!(t.elapsed() < Duration::from_secs(2), "macro did not stop");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        t.elapsed()
+    }
+
+    #[test]
+    fn second_press_stops_immediately() {
+        for repeat in [Repeat::Once, Repeat::Toggle] {
+            let mut e = engine(repeat);
+            tap(&mut e);
+            let run = e.running.get("G1").cloned().expect("running");
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(run.active());
+            tap(&mut e); // toggle off / cancel
+            assert!(e.running.get("G1").is_none(), "{repeat:?}: second press must not start another run");
+            assert!(finish_time(&run) < Duration::from_millis(100), "{repeat:?}: stop was not immediate");
+        }
+    }
+
+    #[test]
+    fn spamming_never_queues() {
+        let mut e = engine(Repeat::Toggle);
+        let mut runs = Vec::new();
+        for _ in 0..9 {
+            tap(&mut e);
+            if let Some(r) = e.running.get("G1") {
+                runs.push(r.clone());
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        // 9 presses: on, off, on, ... on. Only the last run may still be playing.
+        let active = runs.iter().filter(|r| r.active()).count();
+        assert_eq!(active, 1);
+        tap(&mut e);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(runs.iter().all(|r| r.done.load(Ordering::Relaxed)), "all runs finished after the last toggle off");
+    }
+
+    #[test]
+    fn profile_change_stops_macro() {
+        let mut e = engine(Repeat::Toggle);
+        tap(&mut e);
+        let run = e.running.get("G1").cloned().unwrap();
+        e.set_manual_profile(Some("Other".into()));
+        assert!(finish_time(&run) < Duration::from_millis(100));
     }
 }
