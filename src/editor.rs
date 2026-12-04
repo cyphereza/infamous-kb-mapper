@@ -72,8 +72,16 @@ struct CopyConfirm {
     to: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum EditorTab {
+    Actions,
+    Profiles,
+    Settings,
+}
+
 struct App {
     icon: egui::TextureHandle,
+    tab: EditorTab,
     /// Last input seen from the keyboard (for the "is anything arriving?" readout).
     last_input: Option<(String, Instant)>,
     learn_started: Option<Instant>,
@@ -148,6 +156,7 @@ impl App {
         hid.defer_to_daemon.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut app = App {
             icon,
+            tab: EditorTab::Actions,
             dirty: false,
             sel_key: 0,
             sel_profile: cfg.profiles.iter().position(|p| p.name == cfg.default_profile).unwrap_or(0),
@@ -653,34 +662,37 @@ impl eframe::App for App {
                 });
             });
 
-        egui::Panel::left("keys")
-            .resizable(false)
-            .exact_size(244.0)
-            .frame(egui::Frame::new().fill(theme::CHROME).inner_margin(16))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.key_picker(ui));
-            });
+        if self.tab != EditorTab::Settings {
+            egui::Panel::left(("editor_sidebar", self.tab))
+                .resizable(false)
+                .exact_size(244.0)
+                .frame(egui::Frame::new().fill(theme::CHROME).inner_margin(16))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| match self.tab {
+                            EditorTab::Actions => self.key_picker(ui),
+                            EditorTab::Profiles => self.profile_picker(ui),
+                            EditorTab::Settings => {}
+                        });
+                });
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BACKGROUND).inner_margin(18))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
+                    .id_salt(self.tab)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         theme::card().show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.heading("Profiles");
-                            self.profile_bar(ui);
+                            match self.tab {
+                                EditorTab::Actions => self.action_editor(ui),
+                                EditorTab::Profiles => self.profile_editor(ui),
+                                EditorTab::Settings => self.keyboard_settings(ui),
+                            }
                         });
-                        ui.add_space(4.0);
-                        if !self.cfg.keys.is_empty() {
-                            theme::card().show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                self.action_editor(ui);
-                            });
-                        }
                     });
             });
 
@@ -813,9 +825,27 @@ impl App {
             },
         );
         ui.separator();
+        let capturing = !matches!(self.capture, Capture::Off) || !matches!(self.learn, Learn::Off);
         ui.horizontal_wrapped(|ui| {
-            self.keyboard_settings(ui);
+            for (tab, label) in [
+                (EditorTab::Actions, "G-key actions"),
+                (EditorTab::Profiles, "Profiles"),
+                (EditorTab::Settings, "Settings"),
+            ] {
+                let selected = self.tab == tab;
+                let button = egui::Button::selectable(selected, label);
+                if ui.add_enabled(!capturing || selected, button)
+                    .on_disabled_hover_text("Finish or cancel key capture before switching tabs.")
+                    .clicked()
+                {
+                    self.tab = tab;
+                }
+            }
         });
+        if self.tab == EditorTab::Actions {
+            ui.separator();
+            self.action_profile_bar(ui, capturing);
+        }
         if icue_running && self.cfg.pause_when_icue {
             ui.colored_label(
                 theme::WARNING,
@@ -831,6 +861,7 @@ impl App {
     }
 
     fn keyboard_settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Startup");
         if ui
             .checkbox(&mut self.autostart, "Start with Windows")
             .changed()
@@ -839,6 +870,19 @@ impl App {
                 win::set_autostart(self.autostart, &exe.with_file_name("infamous-kb.exe"));
             }
         }
+        ui.label(egui::RichText::new("Launch the background app when you sign in.").small().weak());
+        ui.separator();
+        ui.heading("Keyboard behavior");
+        self.dirty |= ui
+            .checkbox(&mut self.cfg.suppress_vk_triggers, "Swallow trigger keys")
+            .on_hover_text("When a normal key (e.g. F13) is a trigger, don't pass it on to apps")
+            .changed();
+        ui.label(egui::RichText::new("Keep trigger keystrokes, such as F13, from reaching the foreground app.").small().weak());
+        self.dirty |= ui
+            .checkbox(&mut self.cfg.pause_when_icue, "Turn off while iCUE runs")
+            .on_hover_text("Give iCUE priority: all Infamous KB mappings stop while iCUE.exe is running and resume when it exits")
+            .changed();
+        ui.label(egui::RichText::new("Pause Infamous KB mappings while Corsair iCUE is open.").small().weak());
         let mut software_mode = self.cfg.software_mode;
         if ui
             .checkbox(&mut software_mode, "Software mode when iCUE is closed")
@@ -847,14 +891,7 @@ impl App {
         {
             self.set_software_mode(software_mode);
         }
-        self.dirty |= ui
-            .checkbox(&mut self.cfg.suppress_vk_triggers, "Swallow trigger keys")
-            .on_hover_text("When a normal key (e.g. F13) is a trigger, don't pass it on to apps")
-            .changed();
-        self.dirty |= ui
-            .checkbox(&mut self.cfg.pause_when_icue, "Turn off while iCUE runs")
-            .on_hover_text("Give iCUE priority: all Infamous KB mappings stop while iCUE.exe is running and resume when it exits")
-            .changed();
+        ui.label(egui::RichText::new("Let supported Corsair keyboards report G-key presses without iCUE.").small().weak());
     }
 
     fn key_picker(&mut self, ui: &mut egui::Ui) {
@@ -959,20 +996,58 @@ impl App {
         ui.label(egui::RichText::new("G-key actions are paused while this window is in front. Use \"Test in 3 s\" to try one.").small().weak());
     }
 
-    fn profile_bar(&mut self, ui: &mut egui::Ui) {
+    fn action_profile_bar(&mut self, ui: &mut egui::Ui, capturing: bool) {
         ui.horizontal_wrapped(|ui| {
-            ui.label("Editing profile");
-            let before = self.sel_profile;
-            egui::ComboBox::from_id_salt("profile")
-                .selected_text(self.cfg.profiles.get(self.sel_profile).map(|p| p.name.as_str()).unwrap_or(""))
-                .show_ui(ui, |ui| {
-                    for (i, p) in self.cfg.profiles.iter().enumerate() {
-                        let label = if p.name == self.cfg.default_profile { format!("{} (default)", p.name) } else { p.name.clone() };
-                        ui.selectable_value(&mut self.sel_profile, i, label);
-                    }
-                });
-            if before != self.sel_profile {
-                self.sync_apps_text();
+            ui.label("Editing actions for");
+            ui.add_enabled_ui(!capturing, |ui| {
+                let before = self.sel_profile;
+                egui::ComboBox::from_id_salt("action_profile")
+                    .selected_text(&self.cfg.profiles[self.sel_profile].name)
+                    .show_ui(ui, |ui| {
+                        for (i, profile) in self.cfg.profiles.iter().enumerate() {
+                            ui.selectable_value(&mut self.sel_profile, i, &profile.name);
+                        }
+                    });
+                if before != self.sel_profile {
+                    self.sync_apps_text();
+                }
+                if ui.button("Edit profile").clicked() {
+                    self.tab = EditorTab::Profiles;
+                }
+            });
+        });
+    }
+
+    fn profile_picker(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Profiles");
+        let before = self.sel_profile;
+        for (index, profile) in self.cfg.profiles.iter().enumerate() {
+            let scope = if profile.name == self.cfg.default_profile {
+                "Global"
+            } else if profile.apps.is_empty() {
+                "Manual"
+            } else {
+                "App-specific"
+            };
+            let row = egui::Button::new(&profile.name)
+                .selected(index == self.sel_profile)
+                .right_text(egui::RichText::new(scope).small().weak())
+                .truncate()
+                .min_size(egui::vec2(ui.available_width(), 36.0));
+            if ui.add(row).on_hover_text(&profile.name).clicked() {
+                self.sel_profile = index;
+            }
+        }
+        if before != self.sel_profile {
+            self.sync_apps_text();
+        }
+    }
+
+    fn profile_editor(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(&self.cfg.profiles[self.sel_profile].name);
+            if ui.button("Edit G-key actions").clicked() {
+                self.tab = EditorTab::Actions;
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -1026,16 +1101,6 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 self.app_picker(ui, "Make a profile for an app...", BrowseFor::NewProfile);
             });
-            let others: Vec<String> = self
-                .cfg
-                .profiles
-                .iter()
-                .filter(|p| !p.apps.is_empty())
-                .map(|p| format!("{} ({})", p.name, p.apps.join(", ")))
-                .collect();
-            if !others.is_empty() {
-                ui.label(format!("App profiles: {}", others.join("; ")));
-            }
             return;
         }
         ui.horizontal_wrapped(|ui| {
