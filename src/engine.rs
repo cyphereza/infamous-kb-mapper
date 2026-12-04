@@ -463,7 +463,7 @@ mod tests {
         cfg.keys = vec![KeyDef { name: "G1".into(), trigger: None }];
         let mut b = BTreeMap::new();
         b.insert("G1".to_string(), Action::Macro { steps: vec![Step::Delay(5000)], repeat, repeat_delay_ms: 0 });
-        cfg.profiles = vec![Profile { name: "Default".into(), apps: vec![], bindings: b, interrupts: BTreeSet::new() }];
+        cfg.profiles = vec![Profile { name: "Default".into(), apps: vec![], bindings: b, interrupts: BTreeSet::new(), colors: None }];
         Engine::new(cfg)
     }
 

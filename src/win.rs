@@ -44,6 +44,16 @@ pub fn process_running(exe: &str) -> bool {
 
 /// Executable file name (e.g. "chrome.exe") of the process owning a window.
 pub fn window_exe(hwnd: HWND) -> Option<String> {
+    window_exe_path(hwnd).as_deref().map(exe_name)
+}
+
+/// File name part of a path ("C:\Games\game.exe" -> "game.exe").
+pub fn exe_name(path: &str) -> String {
+    path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()
+}
+
+/// Full path of the executable of the process owning a window.
+pub fn window_exe_path(hwnd: HWND) -> Option<String> {
     unsafe {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
@@ -61,8 +71,7 @@ pub fn window_exe(hwnd: HWND) -> Option<String> {
         if ok == 0 {
             return None;
         }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        full.rsplit('\\').next().map(str::to_string)
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
     }
 }
 
@@ -202,16 +211,16 @@ pub const MSG_RELOAD: u32 = WM_APP + 10;
 /// wparam 1 = pause actions (editor is learning keys), 0 = resume.
 pub const MSG_PAUSE: u32 = WM_APP + 11;
 
-/// Executable names of apps that currently have a visible main window, sorted.
+/// Full paths of apps that currently have a visible main window, sorted by file name.
 pub fn running_apps() -> Vec<String> {
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> windows_sys::core::BOOL {
         let v = &mut *(lp as *mut Vec<String>);
         if IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() && GetWindowTextLengthW(h) > 0 {
-            if let Some(exe) = window_exe(h) {
-                let lower = exe.to_ascii_lowercase();
+            if let Some(path) = window_exe_path(h) {
+                let lower = exe_name(&path).to_ascii_lowercase();
                 let skip = lower.starts_with("infamous-kb") || lower == "textinputhost.exe" || lower == "applicationframehost.exe";
-                if !skip && !v.iter().any(|e| e.eq_ignore_ascii_case(&exe)) {
-                    v.push(exe);
+                if !skip && !v.iter().any(|e| exe_name(e).eq_ignore_ascii_case(&lower)) {
+                    v.push(path);
                 }
             }
         }
@@ -219,11 +228,57 @@ pub fn running_apps() -> Vec<String> {
     }
     let mut v: Vec<String> = Vec::new();
     unsafe { EnumWindows(Some(each), &mut v as *mut Vec<String> as LPARAM) };
-    v.sort_by_key(|s| s.to_ascii_lowercase());
+    v.sort_by_key(|s| exe_name(s).to_ascii_lowercase());
     v
 }
 
-/// Standard "Open" dialog filtered to programs; returns the chosen file's name (e.g. "Code.exe").
+/// Pixels (RGBA, row by row) of an executable's main icon, at about `size` pixels square.
+pub fn icon_rgba(path: &str, size: i32) -> Option<Vec<[u8; 4]>> {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let wpath = wide(path);
+    let mut icon: HICON = std::ptr::null_mut();
+    unsafe {
+        if PrivateExtractIconsW(wpath.as_ptr(), 0, size, size, &mut icon, std::ptr::null_mut(), 1, 0) == 0 || icon.is_null() {
+            return None;
+        }
+        let mut info: ICONINFO = std::mem::zeroed();
+        let ok = GetIconInfo(icon, &mut info) != 0;
+        DestroyIcon(icon);
+        if !ok {
+            return None;
+        }
+        let mut out = None;
+        if !info.hbmColor.is_null() {
+            let mut bm: BITMAP = std::mem::zeroed();
+            if GetObjectW(info.hbmColor, std::mem::size_of::<BITMAP>() as i32, &mut bm as *mut BITMAP as *mut _) != 0 {
+                let (w, h) = (bm.bmWidth, bm.bmHeight);
+                let mut bmi: BITMAPINFO = std::mem::zeroed();
+                bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                bmi.bmiHeader.biWidth = w;
+                bmi.bmiHeader.biHeight = -h;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+                let mut buf = vec![[0u8; 4]; (w * h).max(0) as usize];
+                let dc = GetDC(std::ptr::null_mut());
+                let rows = GetDIBits(dc, info.hbmColor, 0, h as u32, buf.as_mut_ptr() as *mut _, &mut bmi, DIB_RGB_COLORS);
+                ReleaseDC(std::ptr::null_mut(), dc);
+                if rows > 0 {
+                    // BGRA -> RGBA. Old icons have no alpha channel: treat them as opaque.
+                    let no_alpha = buf.iter().all(|p| p[3] == 0);
+                    out = Some(buf.into_iter().map(|[b, g, r, a]| [r, g, b, if no_alpha { 255 } else { a }]).collect());
+                }
+            }
+            DeleteObject(info.hbmColor);
+        }
+        if !info.hbmMask.is_null() {
+            DeleteObject(info.hbmMask);
+        }
+        out
+    }
+}
+
+/// Standard "Open" dialog filtered to programs; returns the chosen file's full path.
 /// Blocks until closed, so call it off the UI thread. `owner` is an HWND as isize (0 = none).
 pub fn browse_exe(owner: isize) -> Option<String> {
     use windows_sys::Win32::UI::Controls::Dialogs::*;
@@ -241,8 +296,7 @@ pub fn browse_exe(owner: isize) -> Option<String> {
     if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
         return None;
     }
-    let full = from_wide(&file);
-    full.rsplit('\\').next().filter(|s| !s.is_empty()).map(str::to_string)
+    Some(from_wide(&file)).filter(|s| !s.is_empty())
 }
 
 /// Title of this instance's settings window (a copy using IKB_CONFIG_DIR gets its own).
@@ -290,4 +344,15 @@ pub fn notify_daemon(msg: u32, wparam: usize) -> bool {
         return false;
     }
     unsafe { PostMessageW(h, msg, wparam, 0) != 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reads_a_real_icon() {
+        let px = super::icon_rgba(r"C:\Windows\explorer.exe", 48).expect("explorer.exe has an icon");
+        assert_eq!(px.len(), 48 * 48);
+        assert!(px.iter().any(|p| p[3] > 0), "icon is not fully transparent");
+        assert!(super::icon_rgba(r"C:\definitely\not\here.exe", 48).is_none());
+    }
 }

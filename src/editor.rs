@@ -108,6 +108,7 @@ struct App {
     capture: Capture,
     record_delays: bool,
     new_profile_name: String,
+    rename_text: String,
     apps_text: String,
     running: Vec<String>,
     running_at: Option<Instant>,
@@ -119,6 +120,8 @@ struct App {
     autostart: bool,
     soft_confirm: Option<SoftConfirm>,
     copy_confirm: Option<CopyConfirm>,
+    /// Open "Delete profile?" box: (profile name, what the user has typed so far).
+    delete_confirm: Option<(String, String)>,
     /// "Pick" on a Move cursor step: (profile, G key, step index, when to read the cursor).
     pick_pos: Option<(usize, usize, usize, Instant)>,
 }
@@ -172,6 +175,7 @@ impl App {
             capture: Capture::Off,
             record_delays: true,
             new_profile_name: String::new(),
+            rename_text: String::new(),
             apps_text: String::new(),
             running: Vec::new(),
             running_at: None,
@@ -181,6 +185,7 @@ impl App {
             autostart: win::autostart_enabled(),
             soft_confirm: None,
             copy_confirm: None,
+            delete_confirm: None,
             pick_pos: None,
             last_input: None,
             learn_started: None,
@@ -612,6 +617,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
         self.pump(ctx);
+        theme::set(ctx, self.cfg.profiles.get(self.sel_profile).and_then(|p| p.colors));
         // Autosave: apply changes ~0.6 s after they are made (not mid-capture).
         // Viewing a key creates an empty "None" entry; drop those so they never count as edits.
         for p in &mut self.cfg.profiles {
@@ -635,7 +641,7 @@ impl eframe::App for App {
         egui::Panel::top("top")
             .frame(
                 egui::Frame::new()
-                    .fill(theme::CHROME)
+                    .fill(theme::pal().chrome)
                     .inner_margin(egui::Margin::symmetric(18, 12)),
             )
             .show(ui, |ui| self.header(ui));
@@ -643,7 +649,7 @@ impl eframe::App for App {
         egui::Panel::bottom("status")
             .frame(
                 egui::Frame::new()
-                    .fill(theme::CHROME)
+                    .fill(theme::pal().chrome)
                     .inner_margin(egui::Margin::symmetric(18, 7)),
             )
             .show(ui, |ui| {
@@ -651,10 +657,10 @@ impl eframe::App for App {
                     let (saved, color) = match (self.dirty, self.first_alert()) {
                         (true, Some(at)) => (
                             format!("Missing key in {at}. Changes pending."),
-                            theme::WARNING,
+                            theme::pal().warning,
                         ),
-                        (true, None) => ("Saving…".into(), theme::MUTED),
-                        _ => ("All changes saved".into(), theme::SUCCESS),
+                        (true, None) => ("Saving…".into(), theme::pal().muted),
+                        _ => ("All changes saved".into(), theme::pal().success),
                     };
                     ui.label(egui::RichText::new(saved).small().color(color));
                     ui.separator();
@@ -676,20 +682,32 @@ impl eframe::App for App {
             egui::Panel::left(("editor_sidebar", self.tab))
                 .resizable(false)
                 .exact_size(244.0)
-                .frame(egui::Frame::new().fill(theme::CHROME).inner_margin(16))
+                .frame(egui::Frame::new().fill(theme::pal().chrome).inner_margin(16))
                 .show(ui, |ui| {
+                    if self.tab == EditorTab::Profiles {
+                        // "+" pinned to the bottom, the list scrolling above it.
+                        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                            self.new_profile_button(ui);
+                            ui.add_space(4.0);
+                            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                egui::ScrollArea::vertical()
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| self.profile_picker(ui));
+                            });
+                        });
+                        return;
+                    }
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| match self.tab {
                             EditorTab::Actions => self.key_picker(ui),
-                            EditorTab::Profiles => self.profile_picker(ui),
-                            EditorTab::Settings => {}
+                            EditorTab::Profiles | EditorTab::Settings => {}
                         });
                 });
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BACKGROUND).inner_margin(18))
+            .frame(egui::Frame::new().fill(theme::pal().background).inner_margin(18))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt(self.tab)
@@ -714,7 +732,7 @@ impl eframe::App for App {
             let mut confirmed = false;
             egui::Window::new("Is your keyboard still typing?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 ui.label("Software mode is on. Type \"ok\" below with the Corsair keyboard to keep it.");
-                ui.colored_label(theme::WARNING, format!("Reverting automatically in {left} s."));
+                ui.colored_label(theme::pal().warning, format!("Reverting automatically in {left} s."));
                 let r = ui.text_edit_singleline(&mut sc.typed);
                 r.request_focus();
                 confirmed = sc.typed.trim().eq_ignore_ascii_case("ok");
@@ -722,6 +740,53 @@ impl eframe::App for App {
             if confirmed {
                 self.soft_confirm = None;
                 self.status = "Software mode kept.".into();
+            }
+        }
+
+        if let Some((name, typed)) = &mut self.delete_confirm {
+            // Like deleting a GitHub repo: type the profile's name to enable the button.
+            let mut answer = None;
+            let modal = egui::Modal::new(egui::Id::unique("delete_confirm")).show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.heading(format!("Delete \"{name}\"?"));
+                ui.add_space(4.0);
+                ui.label("This removes the profile and all its G-key actions. It can't be undone.");
+                ui.add_space(4.0);
+                ui.label(format!("Type {name} to confirm:"));
+                let r = ui.add(egui::TextEdit::singleline(typed).hint_text(name.as_str()).desired_width(f32::INFINITY));
+                r.request_focus();
+                let matches = typed.as_str() == name.as_str();
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let p = theme::pal();
+                    let delete = egui::Button::new(egui::RichText::new("Delete profile").strong().color(p.on_danger))
+                        .fill(p.error)
+                        .stroke(egui::Stroke::new(1.0, p.error));
+                    let enter = matches && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.add_enabled(matches, delete).clicked() || enter {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            if modal.should_close() && answer.is_none() {
+                answer = Some(false);
+            }
+            if let Some(yes) = answer {
+                let (name, _) = self.delete_confirm.take().unwrap();
+                let i = self.cfg.profiles.iter().position(|p| p.name == name);
+                match i {
+                    Some(i) if yes && name != self.cfg.default_profile && self.cfg.profiles.len() > 1 => {
+                        self.cfg.profiles.remove(i);
+                        self.sel_profile = self.cfg.profiles.iter().position(|p| p.name == self.cfg.default_profile).unwrap_or(0);
+                        self.sync_apps_text();
+                        self.dirty = true;
+                        self.status = format!("Deleted profile \"{name}\".");
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -820,13 +885,13 @@ impl App {
                     }
                 }
                 let (label, color) = if running {
-                    ("Background app running", theme::SUCCESS)
+                    ("Background app running", theme::pal().success)
                 } else {
-                    ("Background app stopped", theme::WARNING)
+                    ("Background app stopped", theme::pal().warning)
                 };
                 egui::Frame::new()
-                    .fill(theme::SURFACE)
-                    .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                    .fill(theme::pal().surface)
+                    .stroke(egui::Stroke::new(1.0, theme::pal().border))
                     .inner_margin(egui::Margin::symmetric(9, 5))
                     .corner_radius(7)
                     .show(ui, |ui| {
@@ -858,7 +923,7 @@ impl App {
         }
         if icue_running && self.cfg.pause_when_icue {
             ui.colored_label(
-                theme::WARNING,
+                theme::pal().warning,
                 "iCUE has priority. Mappings are paused while iCUE runs.",
             );
         } else if icue_running {
@@ -914,18 +979,18 @@ impl App {
         let bindings = &self.cfg.profiles[self.sel_profile].bindings;
         for (i, key) in self.cfg.keys.iter().enumerate() {
             let (label, color) = if self.lit.contains(&key.name) {
-                ("Pressed", theme::SUCCESS)
+                ("Pressed", theme::pal().success)
             } else if learning_key == Some(i) {
-                ("Listening…", theme::ACCENT)
+                ("Listening…", theme::pal().accent)
             } else if key.trigger.is_none() {
-                ("Not set up", theme::WARNING)
+                ("Not set up", theme::pal().warning)
             } else {
                 (
                     bindings
                         .get(&key.name)
                         .filter(|a| **a != Action::None)
                         .map_or("Unassigned", Action::kind),
-                    theme::MUTED,
+                    theme::pal().muted,
                 )
             };
             let row = egui::Button::new(
@@ -953,7 +1018,7 @@ impl App {
         let g_keys_silent = !icue && !sw_active;
         if let Some(i) = learning_key {
             ui.colored_label(
-                theme::ACCENT,
+                theme::pal().accent,
                 egui::RichText::new(format!("Press {} now", self.cfg.keys[i].name)).strong(),
             );
             for s in self.learn_seen.iter().rev().take(3) {
@@ -965,7 +1030,7 @@ impl App {
                 .unwrap_or(0);
             if g_keys_silent {
                 ui.colored_label(
-                        theme::WARNING,
+                        theme::pal().warning,
                         "The keyboard is in hardware mode (iCUE closed, software mode off), so G keys send nothing.",
                     );
                 if !self.cfg.software_mode
@@ -985,7 +1050,7 @@ impl App {
             let all_set = self.cfg.keys.iter().all(|k| k.trigger.is_some());
             if g_keys_silent {
                 ui.colored_label(
-                        theme::WARNING,
+                        theme::pal().warning,
                         "G keys are silent in hardware mode. Turn on \"Software mode when iCUE is closed\" (or start iCUE).",
                     );
             }
@@ -1061,32 +1126,15 @@ impl App {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.new_profile_name).hint_text("Profile name").desired_width(130.0));
-            let name = self.new_profile_name.trim().to_string();
+            ui.add(egui::TextEdit::singleline(&mut self.rename_text).hint_text("New name").desired_width(130.0));
+            let name = self.rename_text.trim().to_string();
             let valid = !name.is_empty() && self.cfg.profile(&name).is_none();
-            if ui.add_enabled(valid, egui::Button::new("New")).clicked() {
-                self.cfg.profiles.push(Profile { name: name.clone(), apps: vec![], bindings: BTreeMap::new(), interrupts: BTreeSet::new() });
-                self.sel_profile = self.cfg.profiles.len() - 1;
-                self.new_profile_name.clear();
-                self.sync_apps_text();
-                self.dirty = true;
-            }
-            if ui.add_enabled(valid, egui::Button::new("Copy")).clicked() {
-                let mut p = self.cfg.profiles[self.sel_profile].clone();
-                p.name = name.clone();
-                p.apps.clear();
-                self.cfg.profiles.push(p);
-                self.sel_profile = self.cfg.profiles.len() - 1;
-                self.new_profile_name.clear();
-                self.sync_apps_text();
-                self.dirty = true;
-            }
             if ui.add_enabled(valid, egui::Button::new("Rename")).clicked() {
                 let old = std::mem::replace(&mut self.cfg.profiles[self.sel_profile].name, name.clone());
                 if self.cfg.default_profile == old {
                     self.cfg.default_profile = name.clone();
                 }
-                self.new_profile_name.clear();
+                self.rename_text.clear();
                 self.dirty = true;
             }
             let is_default = self.cfg.profiles[self.sel_profile].name == self.cfg.default_profile;
@@ -1094,13 +1142,11 @@ impl App {
                 self.cfg.default_profile = self.cfg.profiles[self.sel_profile].name.clone();
                 self.dirty = true;
             }
-            if ui.add_enabled(!is_default && self.cfg.profiles.len() > 1, egui::Button::new("Delete")).clicked() {
-                self.cfg.profiles.remove(self.sel_profile);
-                self.sel_profile = 0;
-                self.sync_apps_text();
-                self.dirty = true;
+            if ui.add_enabled(!is_default && self.cfg.profiles.len() > 1, egui::Button::new("Delete...")).clicked() {
+                self.delete_confirm = Some((self.cfg.profiles[self.sel_profile].name.clone(), String::new()));
             }
         });
+        self.profile_colors(ui);
         if self.cfg.profiles[self.sel_profile].name == self.cfg.default_profile {
             ui.label(egui::RichText::new("The default profile applies to apps without their own profile.").weak());
             if !self.cfg.profiles[self.sel_profile].apps.is_empty() {
@@ -1108,9 +1154,6 @@ impl App {
                 self.cfg.profiles[self.sel_profile].apps.clear();
                 self.apps_text.clear();
             }
-            ui.horizontal_wrapped(|ui| {
-                self.app_picker(ui, "Make a profile for an app...", BrowseFor::NewProfile);
-            });
             return;
         }
         ui.horizontal_wrapped(|ui| {
@@ -1130,35 +1173,70 @@ impl App {
         }
     }
 
+    /// Background and foreground pickers; the window's palette is derived from them.
+    fn profile_colors(&mut self, ui: &mut egui::Ui) {
+        let profile = &mut self.cfg.profiles[self.sel_profile];
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Colours:");
+            let mut c = profile.colors.unwrap_or(theme::DEFAULT_COLORS);
+            let mut changed = false;
+            ui.label(egui::RichText::new("Background").weak());
+            changed |= ui.color_edit_button_srgb(&mut c.background).on_hover_text("Window background").changed();
+            ui.label(egui::RichText::new("Foreground").weak());
+            changed |= ui.color_edit_button_srgb(&mut c.foreground).on_hover_text("Accent and text tint").changed();
+            if changed {
+                profile.colors = (c != theme::DEFAULT_COLORS).then_some(c);
+            }
+            if ui.add_enabled(profile.colors.is_some(), egui::Button::new("Reset")).clicked() {
+                profile.colors = None;
+            }
+        });
+        ui.label(egui::RichText::new("Just for fun: this window takes these colours while the profile is selected.").small().weak());
+    }
+
     /// Drop-down of apps that have a window open right now, plus a Browse button for any
     /// program on disk. The chosen app is used for `what`.
     fn app_picker(&mut self, ui: &mut egui::Ui, label: &str, what: BrowseFor) {
         let mut picked = None;
         let resp = egui::ComboBox::from_id_salt(label).selected_text(label).width(200.0).show_ui(ui, |ui| {
-            let stale = self.running_at.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
-            if stale {
-                self.running = win::running_apps();
-                self.running_at = Some(Instant::now());
-            }
-            if self.running.is_empty() {
-                ui.label("No app windows found");
-            }
-            for exe in &self.running {
-                if ui.selectable_label(false, exe).clicked() {
-                    picked = Some(exe.clone());
-                }
-            }
+            picked = self.running_app_list(ui);
         });
         if resp.inner.is_none() {
             // Closed: refresh next time it opens.
             self.running_at = None;
         }
+        self.browse_button(ui, what.clone());
+        if let Some(path) = picked {
+            self.use_app(what, path);
+        }
+    }
+
+    /// Apps with a window open right now (refreshed every 2 s); returns the clicked app's path.
+    fn running_app_list(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        let stale = self.running_at.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
+        if stale {
+            self.running = win::running_apps();
+            self.running_at = Some(Instant::now());
+        }
+        if self.running.is_empty() {
+            ui.label("No app windows found");
+        }
+        let mut picked = None;
+        for path in &self.running {
+            if ui.selectable_label(false, win::exe_name(path)).on_hover_text(path).clicked() {
+                picked = Some(path.clone());
+            }
+        }
+        picked
+    }
+
+    fn browse_button(&mut self, ui: &mut egui::Ui, what: BrowseFor) -> bool {
         let browsing = self.browse.is_some();
-        if ui
+        let clicked = ui
             .add_enabled(!browsing, egui::Button::new("Browse..."))
             .on_hover_text("Pick the app's .exe file, for apps that aren't open right now")
-            .clicked()
-        {
+            .clicked();
+        if clicked {
             let (tx, rx) = channel();
             let owner = win::find_editor_window() as isize;
             let c = ui.ctx().clone();
@@ -1166,15 +1244,72 @@ impl App {
                 let _ = tx.send(win::browse_exe(owner));
                 c.request_repaint();
             });
-            self.browse = Some((what.clone(), rx));
+            self.browse = Some((what, rx));
         }
-        if let Some(exe) = picked {
-            self.use_app(what, exe);
+        clicked
+    }
+
+    /// "+" at the bottom of the profile list: a blank profile, a copy of the selected one,
+    /// or one for an app (coloured from the app's icon).
+    fn new_profile_button(&mut self, ui: &mut egui::Ui) {
+        let button = egui::Button::new(egui::RichText::new("+  New profile").strong())
+            .min_size(egui::vec2(ui.available_width(), 34.0));
+        let resp = ui.add(button);
+        let mut close = false;
+        egui::Popup::from_toggle_button_response(&resp)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .align(egui::RectAlign::TOP_START)
+            .width(260.0)
+            .show(|ui| {
+                ui.label(egui::RichText::new("New profile").strong());
+                let r = ui.add(egui::TextEdit::singleline(&mut self.new_profile_name).hint_text("Name").desired_width(f32::INFINITY));
+                let name = self.new_profile_name.trim().to_string();
+                let valid = !name.is_empty() && self.cfg.profile(&name).is_none();
+                let enter = valid && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(valid, egui::Button::new("Blank")).clicked() || enter {
+                        self.cfg.profiles.push(Profile { name: name.clone(), apps: vec![], bindings: BTreeMap::new(), interrupts: BTreeSet::new(), colors: None });
+                        close = true;
+                    }
+                    let current = self.cfg.profiles[self.sel_profile].name.clone();
+                    if ui
+                        .add_enabled(valid, egui::Button::new("Copy of current").truncate())
+                        .on_hover_text(format!("Same G-key actions and colours as \"{current}\""))
+                        .clicked()
+                    {
+                        let mut p = self.cfg.profiles[self.sel_profile].clone();
+                        p.name = name.clone();
+                        p.apps.clear();
+                        self.cfg.profiles.push(p);
+                        close = true;
+                    }
+                });
+                if close {
+                    self.sel_profile = self.cfg.profiles.len() - 1;
+                    self.new_profile_name.clear();
+                    self.sync_apps_text();
+                    self.dirty = true;
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("For an app").strong());
+                ui.label(egui::RichText::new("Starts from the default profile's actions, coloured from the app's icon.").small().weak());
+                let picked = egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| self.running_app_list(ui)).inner;
+                if let Some(path) = picked {
+                    self.use_app(BrowseFor::NewProfile, path);
+                    close = true;
+                }
+                if self.browse_button(ui, BrowseFor::NewProfile) {
+                    close = true;
+                }
+            });
+        if close {
+            egui::Popup::close_all(ui.ctx());
         }
     }
 
-    /// Apply an app chosen in a picker.
-    fn use_app(&mut self, what: BrowseFor, exe: String) {
+    /// Apply an app chosen in a picker (`path` is the program's full path, or just its name).
+    fn use_app(&mut self, what: BrowseFor, path: String) {
+        let exe = win::exe_name(&path);
         match what {
             BrowseFor::NewProfile => {
                 // Start from a copy of the default profile's keys, active only in that app.
@@ -1190,9 +1325,14 @@ impl App {
                     apps: vec![],
                     bindings: BTreeMap::new(),
                     interrupts: BTreeSet::new(),
+                    colors: None,
                 });
                 p.name = name;
                 p.apps = vec![exe];
+                // Fun: take the app icon's colours (keeps the default's if the icon is grey).
+                if let Some(c) = win::icon_rgba(&path, 48).as_deref().and_then(theme::colors_from_icon) {
+                    p.colors = Some(c);
+                }
                 self.cfg.profiles.push(p);
                 self.sel_profile = self.cfg.profiles.len() - 1;
             }
@@ -1316,7 +1456,7 @@ impl App {
                 });
                 if !combo.is_empty() {
                     if let Err(e) = keys::parse_combo(combo) {
-                        ui.colored_label(theme::ERROR, e);
+                        ui.colored_label(theme::pal().error, e);
                     }
                 }
                 ui.horizontal_wrapped(|ui| {
@@ -1474,9 +1614,9 @@ impl App {
                                         start_capture = Some(Capture::StepKey { idx: i });
                                     }
                                     if let Some(p) = problem {
-                                        ui.colored_label(theme::ERROR, p);
+                                        ui.colored_label(theme::pal().error, p);
                                     } else if *vk == 0 && !r.has_focus() && capturing_step != Some(i) {
-                                        ui.colored_label(theme::WARNING, egui::RichText::new("!").strong())
+                                        ui.colored_label(theme::pal().warning, egui::RichText::new("!").strong())
                                             .on_hover_text("No key set. Changes are not saved until every step has a key.");
                                     }
                                 }
@@ -1484,7 +1624,7 @@ impl App {
                                     ui.label("Tap");
                                     changed |= ui.add(egui::TextEdit::singleline(c).desired_width(ui.available_width().clamp(60.0, 160.0) - 20.0)).changed();
                                     if keys::parse_combo(c).is_err() {
-                                        ui.colored_label(theme::ERROR, "?");
+                                        ui.colored_label(theme::pal().error, "?");
                                     }
                                 }
                                 Step::Text(t) => {

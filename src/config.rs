@@ -203,6 +203,16 @@ pub struct Profile {
     /// latched toggles) before running their own action.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub interrupts: BTreeSet<String>,
+    /// Settings-window colours while this profile is selected (None = built-in theme).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colors: Option<ProfileColors>,
+}
+
+/// Two sRGB colours the settings window derives its whole palette from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileColors {
+    pub background: [u8; 3],
+    pub foreground: [u8; 3],
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -230,7 +240,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             keys: (1..=6).map(|i| KeyDef { name: format!("G{i}"), trigger: default_trigger(&format!("G{i}")) }).collect(),
-            profiles: vec![Profile { name: "Default".into(), apps: vec![], bindings: BTreeMap::new(), interrupts: BTreeSet::new() }],
+            profiles: vec![Profile { name: "Default".into(), apps: vec![], bindings: BTreeMap::new(), interrupts: BTreeSet::new(), colors: None }],
             default_profile: "Default".into(),
             software_mode: false,
             suppress_vk_triggers: true,
