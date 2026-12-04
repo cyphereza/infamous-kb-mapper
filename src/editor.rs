@@ -805,7 +805,7 @@ impl App {
                 self.cfg.profiles[self.sel_profile].apps.clear();
                 self.apps_text.clear();
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Different keys in one app?");
                 self.app_picker(ui, "Make a profile for an app...", BrowseFor::NewProfile);
             });
@@ -821,9 +821,10 @@ impl App {
             }
             return;
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Activate for apps:");
-            let r = ui.add(egui::TextEdit::singleline(&mut self.apps_text).hint_text("game.exe, obs64.exe").desired_width(300.0));
+            let w = ui.available_width().clamp(120.0, 300.0);
+            let r = ui.add(egui::TextEdit::singleline(&mut self.apps_text).hint_text("game.exe, obs64.exe").desired_width(w));
             if r.changed() {
                 self.cfg.profiles[self.sel_profile].apps =
                     self.apps_text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
@@ -969,7 +970,7 @@ impl App {
                     "Acts like this key or shortcut, held for as long as the G key is held."
                 });
                 ui.horizontal(|ui| {
-                    changed |= ui.add(egui::TextEdit::singleline(combo).hint_text("e.g. Ctrl+Shift+Esc, F13, VolumeUp").desired_width(260.0)).changed();
+                    changed |= ui.add(egui::TextEdit::singleline(combo).hint_text("e.g. Ctrl+Shift+Esc, F13, VolumeUp").desired_width(ui.available_width().clamp(120.0, 260.0) - 70.0)).changed();
                     if capturing {
                         ui.label("press the shortcut...");
                     } else if ui.button("Capture").clicked() {
@@ -1013,7 +1014,7 @@ impl App {
                         changed |= ui.add(egui::DragValue::new(repeat_delay_ms).range(0..=600_000).speed(5).suffix(" ms")).changed();
                     });
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if let Some(rec) = &recording_steps {
                         if ui.button("Stop recording").clicked() {
                             stop_record = true;
@@ -1031,7 +1032,7 @@ impl App {
                         }
                     }
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Add:");
                     for (label, s) in [
                         ("Tap", Step::Tap("Enter".into())),
@@ -1052,7 +1053,13 @@ impl App {
                 let down_flags: Vec<bool> = steps.iter().map(|s| matches!(s, Step::KeyDown(_))).collect();
                 egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
                     for (i, s) in steps.iter_mut().enumerate() {
-                        ui.horizontal(|ui| {
+                        let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+                        ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("x").on_hover_text("Delete this step").clicked() { op = Some((i, 0)); }
+                            if ui.small_button("down").clicked() { op = Some((i, 1)); }
+                            if ui.small_button("up").clicked() { op = Some((i, -1)); }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
                             ui.monospace(format!("{:>3}", i + 1));
                             match s {
                                 Step::KeyDown(vk) | Step::KeyUp(vk) => {
@@ -1062,7 +1069,7 @@ impl App {
                                     let buf_id = ui.scope_id().with(("step_key_text", i));
                                     let shown = if *vk == 0 { String::new() } else { keys::vk_name(*vk) };
                                     let mut text = ui.data(|d| d.get_temp::<String>(buf_id)).unwrap_or(shown);
-                                    let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text("key").desired_width(110.0));
+                                    let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text("key").desired_width(ui.available_width().clamp(50.0, 110.0)));
                                     let mut problem = None;
                                     if r.has_focus() {
                                         let t = text.trim();
@@ -1087,7 +1094,7 @@ impl App {
                                         ui.data_mut(|d| d.remove::<String>(buf_id));
                                     }
                                     if capturing_step == Some(i) {
-                                        if ui.button("press a key... (click to cancel)").clicked() {
+                                        if ui.button("press a key (click to cancel)").clicked() {
                                             cancel_capture = true;
                                         }
                                     } else if ui
@@ -1106,24 +1113,20 @@ impl App {
                                 }
                                 Step::Tap(c) => {
                                     ui.label("Tap");
-                                    changed |= ui.add(egui::TextEdit::singleline(c).desired_width(160.0)).changed();
+                                    changed |= ui.add(egui::TextEdit::singleline(c).desired_width(ui.available_width().clamp(60.0, 160.0) - 20.0)).changed();
                                     if keys::parse_combo(c).is_err() {
                                         ui.colored_label(egui::Color32::LIGHT_RED, "?");
                                     }
                                 }
                                 Step::Text(t) => {
                                     ui.label("Text");
-                                    changed |= ui.add(egui::TextEdit::singleline(t).desired_width(240.0)).changed();
+                                    changed |= ui.add(egui::TextEdit::singleline(t).desired_width(ui.available_width().clamp(60.0, 240.0))).changed();
                                 }
                                 Step::Delay(ms) => {
                                     ui.label("Wait");
                                     changed |= ui.add(egui::DragValue::new(ms).range(0..=60_000).suffix(" ms")).changed();
                                 }
                             }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("x").clicked() { op = Some((i, 0)); }
-                                if ui.small_button("down").clicked() { op = Some((i, 1)); }
-                                if ui.small_button("up").clicked() { op = Some((i, -1)); }
                             });
                         });
                     }
@@ -1152,16 +1155,16 @@ impl App {
             Action::Launch { path, args } => {
                 egui::Grid::new("launch").num_columns(2).show(ui, |ui| {
                     ui.label("Program:");
-                    changed |= ui.add(egui::TextEdit::singleline(path).hint_text(r"C:\Program Files\App\app.exe").desired_width(420.0)).changed();
+                    changed |= ui.add(egui::TextEdit::singleline(path).hint_text(r"C:\Program Files\App\app.exe").desired_width((ui.available_width() - 90.0).clamp(150.0, 420.0))).changed();
                     ui.end_row();
                     ui.label("Arguments:");
-                    changed |= ui.add(egui::TextEdit::singleline(args).desired_width(420.0)).changed();
+                    changed |= ui.add(egui::TextEdit::singleline(args).desired_width((ui.available_width() - 90.0).clamp(150.0, 420.0))).changed();
                     ui.end_row();
                 });
             }
             Action::Open { target } => {
                 ui.label("Opens a website, file or folder with its default app.");
-                changed |= ui.add(egui::TextEdit::singleline(target).hint_text("https://... or C:\\path").desired_width(420.0)).changed();
+                changed |= ui.add(egui::TextEdit::singleline(target).hint_text("https://... or C:\\path").desired_width((ui.available_width() - 90.0).clamp(150.0, 420.0))).changed();
             }
             Action::SwitchProfile { name } => {
                 egui::ComboBox::from_id_salt("target_profile").selected_text(name.as_str()).show_ui(ui, |ui| {
