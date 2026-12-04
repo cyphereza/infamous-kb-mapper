@@ -231,6 +231,9 @@ impl Engine {
             }
             return;
         }
+        if self.config.profile(self.active_profile()).is_some_and(|p| p.interrupts.contains(key)) {
+            self.stop_others(key);
+        }
         let action = self
             .config
             .profile(self.active_profile())
@@ -316,6 +319,19 @@ impl Engine {
         }
     }
 
+    /// Stop every other G key's macro, held key and latched toggle (not `key`'s own).
+    fn stop_others(&mut self, key: &str) {
+        self.held.retain(|k, h| k == key || !h.release());
+        self.latched.retain(|k, h| k == key || !h.release());
+        self.running.retain(|k, m| {
+            if k == key {
+                return true;
+            }
+            m.stop();
+            false
+        });
+    }
+
     fn repeat_of(&self, key: &str) -> Option<Repeat> {
         match self.config.profile(self.active_profile())?.bindings.get(key)? {
             Action::Macro { repeat, .. } => Some(*repeat),
@@ -391,7 +407,7 @@ pub fn run_macro(steps: &[Step], repeat: Repeat, repeat_delay_ms: u32, stop: &At
 mod tests {
     use super::*;
     use crate::config::{KeyDef, Profile};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     /// Engine whose G1 plays a macro that only waits (sends no keys).
     fn engine(repeat: Repeat) -> Engine {
@@ -399,8 +415,42 @@ mod tests {
         cfg.keys = vec![KeyDef { name: "G1".into(), trigger: None }];
         let mut b = BTreeMap::new();
         b.insert("G1".to_string(), Action::Macro { steps: vec![Step::Delay(5000)], repeat, repeat_delay_ms: 0 });
-        cfg.profiles = vec![Profile { name: "Default".into(), apps: vec![], bindings: b }];
+        cfg.profiles = vec![Profile { name: "Default".into(), apps: vec![], bindings: b, interrupts: BTreeSet::new() }];
         Engine::new(cfg)
+    }
+
+    /// G1 and G2 both play a waiting macro in toggle mode; `g2_interrupts` sets G2's checkbox.
+    fn two_keys(g2_interrupts: bool) -> Engine {
+        let mut e = engine(Repeat::Toggle);
+        e.config.keys.push(KeyDef { name: "G2".into(), trigger: None });
+        let p = &mut e.config.profiles[0];
+        let m = p.bindings["G1"].clone();
+        p.bindings.insert("G2".into(), m);
+        if g2_interrupts {
+            p.interrupts.insert("G2".into());
+        }
+        e
+    }
+
+    #[test]
+    fn interrupting_key_stops_others() {
+        for interrupts in [false, true] {
+            let mut e = two_keys(interrupts);
+            tap(&mut e);
+            let g1 = e.running.get("G1").cloned().unwrap();
+            e.on_key("G2", true);
+            e.on_key("G2", false);
+            let g2 = e.running.get("G2").cloned().expect("G2 still starts its own macro");
+            if interrupts {
+                assert!(finish_time(&g1) < Duration::from_millis(100), "G1 should stop");
+                assert!(e.running.get("G1").is_none());
+            } else {
+                std::thread::sleep(Duration::from_millis(60));
+                assert!(g1.active(), "G1 should keep running");
+            }
+            assert!(g2.active());
+            e.release_all();
+        }
     }
 
     fn tap(e: &mut Engine) {

@@ -8,7 +8,7 @@ use ikb::config::{Action, Config, KeyDef, Profile, Repeat, Step, Trigger};
 use ikb::corsair::{self, HidChange};
 use ikb::keys;
 use ikb::win::{self, HookKey};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -65,6 +65,13 @@ struct SoftConfirm {
     typed: String,
 }
 
+/// A copy of one G key's action onto another that already has one, waiting for "Replace".
+struct CopyConfirm {
+    profile: usize,
+    from: String,
+    to: String,
+}
+
 struct App {
     icon: egui::TextureHandle,
     /// Last input seen from the keyboard (for the "is anything arriving?" readout).
@@ -103,6 +110,7 @@ struct App {
     status: String,
     autostart: bool,
     soft_confirm: Option<SoftConfirm>,
+    copy_confirm: Option<CopyConfirm>,
 }
 
 /// What a picked program is for.
@@ -161,6 +169,7 @@ impl App {
             status: String::new(),
             autostart: win::autostart_enabled(),
             soft_confirm: None,
+            copy_confirm: None,
             last_input: None,
             learn_started: None,
             learn_seen: Vec::new(),
@@ -485,6 +494,33 @@ impl App {
         }
     }
 
+    /// Copy `from`'s action onto `to` in profile `profile`, replacing whatever `to` had.
+    fn copy_action(&mut self, profile: usize, from: &str, to: &str) {
+        let Some(p) = self.cfg.profiles.get_mut(profile) else { return };
+        let Some(a) = p.bindings.get(from).cloned() else { return };
+        p.bindings.insert(to.to_string(), a);
+        // "Stops other G keys" is part of how the key behaves: copy it too.
+        if p.interrupts.contains(from) {
+            p.interrupts.insert(to.to_string());
+        } else {
+            p.interrupts.remove(to);
+        }
+        self.status = format!("Copied {from} to {to}.");
+        self.dirty = true;
+    }
+
+    /// Copy the selected key's action to `to`, asking first if `to` already has an action.
+    fn request_copy(&mut self, to: String) {
+        let from = self.cfg.keys[self.sel_key].name.clone();
+        let profile = self.sel_profile;
+        let taken = self.cfg.profiles[profile].bindings.get(&to).is_some_and(|a| *a != Action::None);
+        if taken {
+            self.copy_confirm = Some(CopyConfirm { profile, from, to });
+        } else {
+            self.copy_action(profile, &from, &to);
+        }
+    }
+
     fn current_action_mut(&mut self) -> Option<&mut Action> {
         let key = self.cfg.keys.get(self.sel_key)?.name.clone();
         let p = self.cfg.profiles.get_mut(self.sel_profile)?;
@@ -664,6 +700,42 @@ impl eframe::App for App {
             if confirmed {
                 self.soft_confirm = None;
                 self.status = "Software mode kept.".into();
+            }
+        }
+
+        if let Some(cc) = &self.copy_confirm {
+            let p = &self.cfg.profiles[cc.profile];
+            let kind = |k: &str| p.bindings.get(k).map_or("None", Action::kind);
+            let (to_kind, from_kind) = (kind(&cc.to), kind(&cc.from));
+            let mut answer = None;
+            let modal = egui::Modal::new(egui::Id::unique("copy_confirm")).show(ctx, |ui| {
+                ui.set_width(340.0);
+                ui.heading(format!("Replace {}'s action?", cc.to));
+                ui.add_space(4.0);
+                ui.label(format!(
+                    "{} already has a {to_kind} action in profile \"{}\". Replace it with {}'s {from_kind} action?",
+                    cc.to, p.name, cc.from
+                ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if theme::primary(ui, "Replace").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            if modal.should_close() && answer.is_none() {
+                answer = Some(false);
+            }
+            if let Some(yes) = answer {
+                let cc = self.copy_confirm.take().unwrap();
+                if yes {
+                    self.copy_action(cc.profile, &cc.from, &cc.to);
+                } else {
+                    self.status = format!("{} left unchanged.", cc.to);
+                }
             }
         }
     }
@@ -908,7 +980,7 @@ impl App {
             let name = self.new_profile_name.trim().to_string();
             let valid = !name.is_empty() && self.cfg.profile(&name).is_none();
             if ui.add_enabled(valid, egui::Button::new("New")).clicked() {
-                self.cfg.profiles.push(Profile { name: name.clone(), apps: vec![], bindings: BTreeMap::new() });
+                self.cfg.profiles.push(Profile { name: name.clone(), apps: vec![], bindings: BTreeMap::new(), interrupts: BTreeSet::new() });
                 self.sel_profile = self.cfg.profiles.len() - 1;
                 self.new_profile_name.clear();
                 self.sync_apps_text();
@@ -1042,6 +1114,7 @@ impl App {
                     name: String::new(),
                     apps: vec![],
                     bindings: BTreeMap::new(),
+                    interrupts: BTreeSet::new(),
                 });
                 p.name = name;
                 p.apps = vec![exe];
@@ -1082,6 +1155,27 @@ impl App {
         let mut cancel_capture = false;
         let mut changed = false;
         let recording_steps: Option<Vec<Step>> = if let Capture::Record { steps, .. } = &self.capture { Some(steps.clone()) } else { None };
+        // Other G keys and what they do now, for "Copy to".
+        let copy_targets: Vec<(String, &'static str)> = {
+            let b = &self.cfg.profiles[self.sel_profile].bindings;
+            self.cfg
+                .keys
+                .iter()
+                .filter(|k| k.name != key_name)
+                .map(|k| (k.name.clone(), b.get(&k.name).map_or("None", Action::kind)))
+                .collect()
+        };
+        let mut copy_to: Option<String> = None;
+        let mut interrupts = self.cfg.profiles[self.sel_profile].interrupts.contains(&key_name);
+        if ui
+            .checkbox(&mut interrupts, "Stops other G keys")
+            .on_hover_text("Pressing this key first stops the other G keys' running macros, held keys and toggle holds (in this profile)")
+            .changed()
+        {
+            let set = &mut self.cfg.profiles[self.sel_profile].interrupts;
+            if interrupts { set.insert(key_name.clone()); } else { set.remove(&key_name); }
+            self.dirty = true;
+        }
         let action = self.cfg.profiles[self.sel_profile].bindings.entry(key_name.clone()).or_default();
 
         ui.horizontal(|ui| {
@@ -1096,6 +1190,22 @@ impl App {
                 *action = Action::from_kind(kind);
                 changed = true;
             }
+            let can_copy = *action != Action::None && !capturing;
+            ui.add_space(12.0);
+            ui.add_enabled_ui(can_copy, |ui| {
+                egui::ComboBox::from_id_salt("copy_to")
+                    .selected_text("Copy to...")
+                    .show_ui(ui, |ui| {
+                        for (name, kind) in &copy_targets {
+                            let label = if *kind == "None" { name.clone() } else { format!("{name}  ({kind}, will ask)") };
+                            if ui.selectable_label(false, label).clicked() {
+                                copy_to = Some(name.clone());
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Copy this action to another G key in this profile");
+            });
         });
         ui.add_space(6.0);
 
@@ -1353,6 +1463,9 @@ impl App {
 
         if changed {
             self.dirty = true;
+        }
+        if let Some(to) = copy_to {
+            self.request_copy(to);
         }
         if cancel_capture {
             self.capture = Capture::Off;
