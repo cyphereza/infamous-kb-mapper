@@ -19,6 +19,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 enum Event {
     Hid(HidChange),
     Vk(u16, bool),
+    /// A key set as a stop key was physically pressed or released.
+    StopKey(u16, bool),
     Foreground(String),
     Reload(Config),
     /// One of the pause flags changed; the engine re-reads them.
@@ -39,6 +41,8 @@ const TIMER_ICUE: usize = 1;
 
 /// 256-bit set of VKs used as triggers; read by the keyboard hook without locking.
 static VK_TRIGGERS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// 256-bit set of VKs used as stop keys (in any profile); reported, never swallowed.
+static VK_STOPS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Paused from the tray menu.
 static USER_PAUSED: AtomicBool = AtomicBool::new(false);
 /// Paused while the settings window is capturing keys (learning, recording, Press).
@@ -69,20 +73,20 @@ fn shared() -> &'static Shared {
     SHARED.get().unwrap()
 }
 
-fn set_vk_triggers(vks: &[u16]) {
+fn set_vk_bits(set: &[AtomicU64; 4], vks: &[u16]) {
     let mut bits = [0u64; 4];
     for &v in vks {
         let v = (v & 0xFF) as usize;
         bits[v / 64] |= 1 << (v % 64);
     }
-    for (a, b) in VK_TRIGGERS.iter().zip(bits) {
+    for (a, b) in set.iter().zip(bits) {
         a.store(b, Ordering::Relaxed);
     }
 }
 
-fn is_vk_trigger(vk: u16) -> bool {
+fn has_vk(set: &[AtomicU64; 4], vk: u16) -> bool {
     let v = (vk & 0xFF) as usize;
-    VK_TRIGGERS[v / 64].load(Ordering::Relaxed) & (1 << (v % 64)) != 0
+    set[v / 64].load(Ordering::Relaxed) & (1 << (v % 64)) != 0
 }
 
 fn main() {
@@ -120,7 +124,8 @@ fn main() {
         .spawn(move || {
             let mut engine = Engine::new(config);
             let publish = |e: &Engine, manual: bool| {
-                set_vk_triggers(&e.vk_triggers());
+                set_vk_bits(&VK_TRIGGERS, &e.vk_triggers());
+                set_vk_bits(&VK_STOPS, &e.stop_vks());
                 SUPPRESS.store(e.config.suppress_vk_triggers, Ordering::Relaxed);
                 PAUSE_WHEN_ICUE.store(e.config.pause_when_icue, Ordering::Relaxed);
                 let names = e.config.profiles.iter().map(|p| p.name.clone()).collect();
@@ -153,6 +158,7 @@ fn main() {
                     Event::Vk(vk, p) => {
                         engine.on_trigger(&Trigger::Vk(vk), p);
                     }
+                    Event::StopKey(vk, p) => engine.on_stop_key(vk, p),
                     Event::Foreground(exe) => {
                         if engine.on_foreground(&exe) {
                             manual = false;
@@ -237,7 +243,15 @@ unsafe fn run_ui() {
     check_icue(hwnd);
 
     let hook = win::install_hook(Box::new(|k| {
-        if is_paused() || !is_vk_trigger(k.vk) {
+        // Stop keys are reported even while paused, so the engine always knows which are
+        // held (for "all together"); it ignores the presses while paused.
+        if has_vk(&VK_STOPS, k.vk) {
+            let _ = shared().tx.send(Event::StopKey(k.vk, k.pressed));
+        }
+        if is_paused() {
+            return false;
+        }
+        if !has_vk(&VK_TRIGGERS, k.vk) {
             return false;
         }
         let _ = shared().tx.send(Event::Vk(k.vk, k.pressed));

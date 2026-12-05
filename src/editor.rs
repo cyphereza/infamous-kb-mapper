@@ -58,6 +58,8 @@ enum Capture {
     Record { steps: Vec<Step>, last: Option<u32>, held: HashSet<u16> },
     /// Next key pressed becomes the key of macro step `idx` (Key down / Key up).
     StepKey { idx: usize },
+    /// Next key pressed is added to the selected G key's stop keys.
+    StopKey,
 }
 
 struct SoftConfirm {
@@ -472,6 +474,25 @@ impl App {
                     }
                     self.dirty = true;
                 }
+                Capture::StopKey => {
+                    if !k.pressed {
+                        continue;
+                    }
+                    if let Some(g) = self.g_key_for_vk(k.vk) {
+                        self.status = format!("{g} can't be a stop key. Press another key.");
+                        continue;
+                    }
+                    if keys::vk_mouse_button(k.vk).is_some() {
+                        continue;
+                    }
+                    self.capture = Capture::Off;
+                    let g = self.cfg.keys[self.sel_key].name.clone();
+                    let s = self.cfg.profiles[self.sel_profile].stop_keys.entry(g).or_default();
+                    if !s.keys.contains(&k.vk) {
+                        s.keys.push(k.vk);
+                    }
+                    self.dirty = true;
+                }
                 Capture::Off => {}
             }
         }
@@ -522,6 +543,10 @@ impl App {
         } else {
             p.interrupts.remove(to);
         }
+        match p.stop_keys.get(from).cloned() {
+            Some(s) => p.stop_keys.insert(to.to_string(), s),
+            None => p.stop_keys.remove(to),
+        };
         self.status = format!("Copied {from} to {to}.");
         self.dirty = true;
     }
@@ -1268,7 +1293,7 @@ impl App {
                 let enter = valid && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.horizontal(|ui| {
                     if ui.add_enabled(valid, egui::Button::new("Blank")).clicked() || enter {
-                        self.cfg.profiles.push(Profile { name: name.clone(), apps: vec![], bindings: BTreeMap::new(), interrupts: BTreeSet::new(), colors: None });
+                        self.cfg.profiles.push(Profile { name: name.clone(), apps: vec![], bindings: BTreeMap::new(), interrupts: BTreeSet::new(), stop_keys: BTreeMap::new(), colors: None });
                         close = true;
                     }
                     let current = self.cfg.profiles[self.sel_profile].name.clone();
@@ -1325,6 +1350,7 @@ impl App {
                     apps: vec![],
                     bindings: BTreeMap::new(),
                     interrupts: BTreeSet::new(),
+                    stop_keys: BTreeMap::new(),
                     colors: None,
                 });
                 p.name = name;
@@ -1397,6 +1423,63 @@ impl App {
             let set = &mut self.cfg.profiles[self.sel_profile].interrupts;
             if interrupts { set.insert(key_name.clone()); } else { set.remove(&key_name); }
             self.dirty = true;
+        }
+        {
+            let stop_hover = "Optional. Physically pressing these keyboard keys stops this G key's running macro, held key or toggle hold.                               The keys still type as normal, and keys sent by a macro or remap never count.";
+            let stop_keys = &mut self.cfg.profiles[self.sel_profile].stop_keys;
+            let adding = matches!(self.capture, Capture::StopKey);
+            let mut remove: Option<usize> = None;
+            let mut stop_changed = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Stop keys:").on_hover_text(stop_hover);
+                let s = stop_keys.get(&key_name);
+                let list: Vec<u16> = s.map(|s| s.keys.clone()).unwrap_or_default();
+                let joiner = if s.is_some_and(|s| s.all) { "+" } else { "or" };
+                if list.is_empty() && !adding {
+                    ui.label(egui::RichText::new("none").weak()).on_hover_text(stop_hover);
+                }
+                for (i, vk) in list.iter().enumerate() {
+                    if i > 0 {
+                        ui.label(egui::RichText::new(joiner).weak());
+                    }
+                    if ui
+                        .add_enabled(!capturing, egui::Button::new(format!("{}  ×", keys::vk_name(*vk))))
+                        .on_hover_text("Remove this stop key")
+                        .clicked()
+                    {
+                        remove = Some(i);
+                    }
+                }
+                if adding {
+                    ui.label(egui::RichText::new("press a key...").strong());
+                    if ui.button("Cancel").clicked() {
+                        cancel_capture = true;
+                    }
+                } else if ui.add_enabled(!capturing, egui::Button::new("Add key")).on_hover_text("Press the key to add as a stop key").clicked() {
+                    start_capture = Some(Capture::StopKey);
+                }
+            });
+            if let Some(s) = stop_keys.get_mut(&key_name) {
+                if s.keys.len() >= 2 {
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        stop_changed |= ui.radio_value(&mut s.all, false, "Any one of them (OR)").on_hover_text("Pressing any of these keys stops the action").changed();
+                        stop_changed |= ui.radio_value(&mut s.all, true, "All together (AND)").on_hover_text("The action stops only when all these keys are held down at the same time").changed();
+                    });
+                }
+            }
+            if let Some(i) = remove {
+                if let Some(s) = stop_keys.get_mut(&key_name) {
+                    s.keys.remove(i);
+                    if s.keys.is_empty() {
+                        stop_keys.remove(&key_name);
+                    }
+                }
+                stop_changed = true;
+            }
+            if stop_changed {
+                self.dirty = true;
+            }
         }
         let action = self.cfg.profiles[self.sel_profile].bindings.entry(key_name.clone()).or_default();
 

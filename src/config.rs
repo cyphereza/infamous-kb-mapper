@@ -203,9 +203,45 @@ pub struct Profile {
     /// latched toggles) before running their own action.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub interrupts: BTreeSet<String>,
+    /// Key name -> keyboard keys that, when physically pressed, stop that G key's running
+    /// macro, held key or latched toggle. The keys themselves still reach the app.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stop_keys: BTreeMap<String, StopKeys>,
     /// Settings-window colours while this profile is selected (None = built-in theme).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colors: Option<ProfileColors>,
+}
+
+/// Keys that stop a G key's action.
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(from = "StopKeysRepr")]
+pub struct StopKeys {
+    /// Virtual-key codes.
+    pub keys: Vec<u16>,
+    /// true = all keys held down together (AND); false = any one of them (OR).
+    #[serde(default)]
+    pub all: bool,
+}
+
+/// Also reads the older single-key form (`"G1": 83`).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StopKeysRepr {
+    One(u16),
+    Full {
+        keys: Vec<u16>,
+        #[serde(default)]
+        all: bool,
+    },
+}
+
+impl From<StopKeysRepr> for StopKeys {
+    fn from(r: StopKeysRepr) -> StopKeys {
+        match r {
+            StopKeysRepr::One(vk) => StopKeys { keys: vec![vk], all: false },
+            StopKeysRepr::Full { keys, all } => StopKeys { keys, all },
+        }
+    }
 }
 
 /// Two sRGB colours the settings window derives its whole palette from.
@@ -240,7 +276,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             keys: (1..=6).map(|i| KeyDef { name: format!("G{i}"), trigger: default_trigger(&format!("G{i}")) }).collect(),
-            profiles: vec![Profile { name: "Default".into(), apps: vec![], bindings: BTreeMap::new(), interrupts: BTreeSet::new(), colors: None }],
+            profiles: vec![Profile { name: "Default".into(), apps: vec![], bindings: BTreeMap::new(), interrupts: BTreeSet::new(), stop_keys: BTreeMap::new(), colors: None }],
             default_profile: "Default".into(),
             software_mode: false,
             suppress_vk_triggers: true,

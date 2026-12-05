@@ -2,7 +2,7 @@
 
 use crate::config::{Action, Config, MouseButton, Repeat, Step, Trigger};
 use crate::keys;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -120,6 +120,8 @@ pub struct Engine {
     latched: HashMap<String, Arc<RemapHold>>,
     /// The macro currently playing, per G key.
     running: HashMap<String, Arc<MacroRun>>,
+    /// Stop keys physically held down right now (for "all together" stop keys).
+    stop_down: HashSet<u16>,
     pub paused: bool,
 }
 
@@ -133,6 +135,7 @@ impl Engine {
             held: HashMap::new(),
             latched: HashMap::new(),
             running: HashMap::new(),
+            stop_down: HashSet::new(),
             paused: false,
         };
         e.reindex();
@@ -162,6 +165,48 @@ impl Engine {
     /// Virtual keys used as triggers (the hook swallows these).
     pub fn vk_triggers(&self) -> Vec<u16> {
         self.triggers.keys().filter_map(|t| if let Trigger::Vk(v) = t { Some(*v) } else { None }).collect()
+    }
+
+    /// Keyboard keys set as a stop key in any profile (the hook reports these).
+    pub fn stop_vks(&self) -> Vec<u16> {
+        self.config.profiles.iter().flat_map(|p| p.stop_keys.values().flat_map(|s| s.keys.iter().copied())).collect()
+    }
+
+    /// A stop key was physically pressed or released (injected keys never get here).
+    /// On a new press, stop the G keys (in the active profile) whose stop keys are now
+    /// satisfied: this key for "any", or every one of their keys held for "all".
+    pub fn on_stop_key(&mut self, vk: u16, pressed: bool) {
+        if !pressed {
+            self.stop_down.remove(&vk);
+            return;
+        }
+        if !self.stop_down.insert(vk) || self.paused {
+            return; // auto-repeat of a key already held, or paused
+        }
+        let Some(p) = self.config.profile(self.active_profile()) else { return };
+        let down = &self.stop_down;
+        let keys: Vec<String> = p
+            .stop_keys
+            .iter()
+            .filter(|(_, s)| s.keys.contains(&vk) && (!s.all || s.keys.iter().all(|k| down.contains(k))))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in keys {
+            self.stop_key(&k);
+        }
+    }
+
+    /// Stop one G key's macro, held key and latched toggle.
+    fn stop_key(&mut self, key: &str) {
+        if let Some(h) = self.held.remove(key) {
+            h.release();
+        }
+        if let Some(h) = self.latched.remove(key) {
+            h.release();
+        }
+        if let Some(m) = self.running.remove(key) {
+            m.stop();
+        }
     }
 
     pub fn active_profile(&self) -> &str {
@@ -454,7 +499,7 @@ pub fn run_macro(steps: &[Step], repeat: Repeat, repeat_delay_ms: u32, stop: &At
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{KeyDef, Profile};
+    use crate::config::{KeyDef, Profile, StopKeys};
     use std::collections::{BTreeMap, BTreeSet};
 
     /// Engine whose G1 plays a macro that only waits (sends no keys).
@@ -463,7 +508,7 @@ mod tests {
         cfg.keys = vec![KeyDef { name: "G1".into(), trigger: None }];
         let mut b = BTreeMap::new();
         b.insert("G1".to_string(), Action::Macro { steps: vec![Step::Delay(5000)], repeat, repeat_delay_ms: 0 });
-        cfg.profiles = vec![Profile { name: "Default".into(), apps: vec![], bindings: b, interrupts: BTreeSet::new(), colors: None }];
+        cfg.profiles = vec![Profile { name: "Default".into(), apps: vec![], bindings: b, interrupts: BTreeSet::new(), stop_keys: BTreeMap::new(), colors: None }];
         Engine::new(cfg)
     }
 
@@ -547,6 +592,55 @@ mod tests {
         tap(&mut e);
         std::thread::sleep(Duration::from_millis(60));
         assert!(runs.iter().all(|r| r.done.load(Ordering::Relaxed)), "all runs finished after the last toggle off");
+    }
+
+    #[test]
+    fn stop_key_stops_its_g_key() {
+        let mut e = two_keys(false);
+        e.config.profiles[0].stop_keys.insert("G1".into(), StopKeys { keys: vec![0x53, 0x41], all: false }); // S or A
+        tap(&mut e);
+        e.on_key("G2", true);
+        e.on_key("G2", false);
+        let g1 = e.running.get("G1").cloned().unwrap();
+        let g2 = e.running.get("G2").cloned().unwrap();
+        e.on_stop_key(0x57, true); // W: not a stop key
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(g1.active());
+        e.on_stop_key(0x41, true);
+        assert!(finish_time(&g1) < Duration::from_millis(100), "G1 should stop");
+        assert!(g2.active(), "G2 has no stop key");
+        // G1 starts fresh on its next press (not treated as a toggle-off).
+        tap(&mut e);
+        assert!(e.running.get("G1").is_some_and(|r| r.active()));
+        e.release_all();
+    }
+
+    #[test]
+    fn all_together_stop_keys() {
+        let mut e = engine(Repeat::Toggle);
+        e.config.profiles[0].stop_keys.insert("G1".into(), StopKeys { keys: vec![0x53, 0x41], all: true }); // S and A
+        tap(&mut e);
+        let g1 = e.running.get("G1").cloned().unwrap();
+        e.on_stop_key(0x53, true);
+        e.on_stop_key(0x53, false);
+        e.on_stop_key(0x41, true);
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(g1.active(), "S then A one at a time must not stop it");
+        e.on_stop_key(0x53, true); // A still held: now both are down
+        assert!(finish_time(&g1) < Duration::from_millis(100), "S+A together should stop G1");
+        // Still holding both: auto-repeat must not stop a fresh run.
+        tap(&mut e);
+        e.on_stop_key(0x53, true);
+        e.on_stop_key(0x41, true);
+        assert!(e.running.get("G1").is_some_and(|r| r.active()));
+        e.release_all();
+    }
+
+    #[test]
+    fn old_single_stop_key_still_loads() {
+        let m: BTreeMap<String, StopKeys> = serde_json::from_str(r#"{"G1": 83, "G2": {"keys": [65, 68], "all": true}}"#).unwrap();
+        assert_eq!(m["G1"], StopKeys { keys: vec![83], all: false });
+        assert_eq!(m["G2"], StopKeys { keys: vec![65, 68], all: true });
     }
 
     #[test]
